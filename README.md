@@ -164,7 +164,7 @@ StreamHive's server has to keep running: it relays live video connections, chat 
   3. Fill in `SUPABASE_URL` and `SUPABASE_SECRET_KEY` (same values as in your `.env`). This is required: Render's disk is wiped on every restart, so data has to be stored in Supabase.
   4. After the deploy, the app is at `https://streamhive-xxxx.onrender.com`. It has HTTPS, so cameras work on phones too.
 
-  On the free plan the server sleeps after 15 minutes without visitors; the next visit wakes it up in about a minute (live streams and chat history are reset then, accounts and payments stay in Supabase). Simulcast (no ffmpeg on Render's free plan) and AutoMod (no Ollama) are off there. Every push to `main` redeploys automatically.
+  On the free plan the server sleeps after 15 minutes without visitors; the next visit wakes it up in about a minute (live streams and chat history are reset then, accounts and payments stay in Supabase). Render includes ffmpeg, so simulcast works there. AutoMod is off there (Render has no Ollama). Every push to `main` redeploys automatically.
 
   ⚠️ Don't run your local server against the same Supabase project while the Render app is live: both keep their own copy of the data and can overwrite each other's changes. Locally, remove the two `SUPABASE_` lines from `.env` (or use a second Supabase project).
 
