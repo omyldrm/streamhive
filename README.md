@@ -10,7 +10,7 @@ Team 2 · KdG · Problem statement dated 05.11.2026
 ## How StreamHive answers the problem statement
 
 | Problem (from the problem statement) | What StreamHive does |
-|---|---|
+| --- | --- |
 | Beginners must install and configure OBS | **Go live in the browser.** Open *Go live*, tap *Use camera* or *Share screen*, add a title, press *Go live*. Nothing to install. |
 | Streaming needs a powerful computer | Works on a **phone** or a basic laptop. The browser encodes the video in hardware. You can switch between front and back cameras. |
 | Donations live on external services | **Built-in donations** with preset or custom amounts and a message. A fee breakdown (8% commission, payment processing included) is shown before paying. The donation appears as an on-stream alert and in chat. |
@@ -54,9 +54,11 @@ To watch your own stream, open the channel in a **second browser or a private wi
 Browsers only allow camera access on **HTTPS** (or `localhost`). To go live from a phone on your network, use one of these options:
 
 - **HTTPS directly:** create a certificate (for example with [mkcert](https://github.com/FiloSottile/mkcert)) and start with
+
   ```bash
   SSL_KEY=key.pem SSL_CERT=cert.pem npm start
   ```
+
 - **Tunnel:** expose port 3000 over HTTPS with a tunnel service such as `cloudflared tunnel --url http://localhost:3000`.
 
 Watching does not need HTTPS. Only going live does.
@@ -64,7 +66,7 @@ Watching does not need HTTPS. Only going live does.
 ### Configuration (environment variables)
 
 | Variable | Default | Purpose |
-|---|---|---|
+| --- | --- | --- |
 | `PORT` | `3000` | HTTP port |
 | `HOST` | `0.0.0.0` | Bind address |
 | `DATA_DIR` | `./data` | Where `db.json` is stored |
@@ -95,6 +97,7 @@ StreamHive can go live on other platforms at the same time. It works like OBS: e
 How it works: the studio records its outgoing stream in the browser (MediaRecorder) and uploads it in 1-second pieces to `/api/restream/chunk`. `restream.js` pipes them into ffmpeg, which encodes once to H.264/AAC (720p, or 1080p for Hive Pro) with a keyframe every 2 seconds, and sends it to every chosen platform using ffmpeg's `tee` output. Switching between camera and screen restarts the recording, which gives a 1–2 second gap on the other platforms. Your StreamHive viewers keep watching over WebRTC as before.
 
 Good to know:
+
 - **Bandwidth:** the server uploads the stream once per platform (about 3 Mbit/s each, 6 Mbit/s with Hive Pro HD). On a home connection, simulcast to two platforms at most.
 - **TikTok** only gives stream keys to accounts with LIVE access, and often creates a new key for every stream: paste the new key in Settings before going live.
 - **YouTube** can take up to 24 hours to enable live streaming for a channel the first time.
@@ -180,7 +183,7 @@ npm test
 
 ## Architecture
 
-```
+```text
 public/            Web app (vanilla HTML/CSS/JS, no build step)
   index.html       Landing page (home)
   browse.html      Browse: live streams + discover channels
@@ -218,5 +221,7 @@ This is a complete, working product prototype. These parts are deliberately simp
 3. **TURN server.** Some viewers on corporate or mobile networks need a relay. Set the `TURN_*` variables (for example with coturn).
 4. **Database.** Replace the JSON file with PostgreSQL once there are many users.
 5. **Moderation and safety.** Reporting, AutoMod (AI moderation), timeouts and bans are in place. Next steps: a review queue for StreamHive's own moderators, appeals, age rating, and storing the moderation log in the database (it is kept in memory now).
-# streamhive
+
+## Streamhive
+
 The Stream Service Everyone Should Use
