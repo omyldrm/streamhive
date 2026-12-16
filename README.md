@@ -219,4 +219,4 @@ This is a complete, working product prototype. These parts are deliberately simp
 4. **Database.** Replace the JSON file with PostgreSQL once there are many users.
 5. **Moderation and safety.** Reporting, AutoMod (AI moderation), timeouts and bans are in place. Next steps: a review queue for StreamHive's own moderators, appeals, age rating, and storing the moderation log in the database (it is kept in memory now).
 # streamhive
-The Greatest Place for all your Streaming
+The Stream Service Everyone Should Use
