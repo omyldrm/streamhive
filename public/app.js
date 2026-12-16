@@ -2505,7 +2505,7 @@
             <strong>🖥️ You're sharing your screen.</strong>
             <span>Tips: share a single window or tab instead of your whole screen, and tick <em>Share audio</em> so viewers hear your game or music. Don't share this StreamHive tab itself — that creates an endless mirror. Turn on <strong>🙂 Cam bubble</strong> to show your face in the corner.</span>
           </div>
-          ${state.mock ? `<div class="demo-live-note">🧪 <span><strong>Demo mode:</strong> you opened StreamHive as a file, so going live is simulated with sample viewers. To let real people watch your camera or screen — on any device — start the server with <code>npm start</code> and open <strong>http://localhost:3000/live.html</strong>.</span></div>` : ''}
+          ${state.mock ? `<div class="demo-live-note">🧪 <span><strong>Demo mode:</strong> ${location.protocol === 'file:' ? 'you opened StreamHive as a file, so going live is simulated with sample viewers. To let real people watch your camera or screen — on any device — start the server with <code>npm start</code> and open <strong>http://localhost:3000/live.html</strong>.' : 'this is the demo version of StreamHive, so going live is simulated with sample viewers and payments are fake. Nothing you do here is saved on a server.'}</span></div>` : ''}
           <form class="card pad form" id="live-form" novalidate>
             <div class="form-row">
               <label class="grow">Stream title<input name="title" maxlength="100" required placeholder="What are you streaming today?"></label>

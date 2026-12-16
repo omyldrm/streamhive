@@ -154,6 +154,22 @@ By default StreamHive saves everything in `data/db.json`. To use a Supabase (Pos
 
 How it works: `supabase-store.js` loads all tables when the server starts and, after every change, sends only the rows that changed (no extra npm packages; it uses Supabase's REST API). Row Level Security is enabled on every table without public policies, so only the server, with the secret key, can read or write. Keep that key out of the website files and out of Git. Live state (who is streaming, chat history) stays in memory as before. Tests always use a local database, even if `.env` points to Supabase.
 
+### Hosting online (Render + Vercel)
+
+StreamHive's server has to keep running: it relays live video connections, chat and viewer counts, and keeps live streams in memory. **Vercel can't run it** (Vercel only runs short functions that stop after each request), so the project is hosted in two places:
+
+- **Real app on [Render](https://render.com)** (free plan), using `render.yaml`:
+  1. Sign up at render.com with your GitHub account.
+  2. **New → Blueprint**, pick this repository, and confirm.
+  3. Fill in `SUPABASE_URL` and `SUPABASE_SECRET_KEY` (same values as in your `.env`). This is required: Render's disk is wiped on every restart, so data has to be stored in Supabase.
+  4. After the deploy, the app is at `https://streamhive-xxxx.onrender.com`. It has HTTPS, so cameras work on phones too.
+
+  On the free plan the server sleeps after 15 minutes without visitors; the next visit wakes it up in about a minute (live streams and chat history are reset then, accounts and payments stay in Supabase). Simulcast (no ffmpeg on Render's free plan) and AutoMod (no Ollama) are off there. Every push to `main` redeploys automatically.
+
+  ⚠️ Don't run your local server against the same Supabase project while the Render app is live: both keep their own copy of the data and can overwrite each other's changes. Locally, remove the two `SUPABASE_` lines from `.env` (or use a second Supabase project).
+
+- **Demo on [Vercel](https://vercel.com)**: `vercel.json` and `.vercelignore` make Vercel serve only the `public/` folder. Without a server behind it, the site switches to demo mode by itself (sample streamers, simulated going live, fake payments). Good for showing the product without waking up the server.
+
 ### Tests
 
 ```bash

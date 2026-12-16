@@ -1,0 +1,6 @@
+# Vercel only hosts the website files (public/) as a demo. Vercel can't run server.js:
+# it needs one always-on process for live video, chat and viewer counts (see README, "Hosting").
+# Everything except public/ and vercel.json stays out of the Vercel upload.
+/*
+!/public
+!/vercel.json

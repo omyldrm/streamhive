@@ -41,6 +41,17 @@ loadEnvFile(path.join(__dirname, '.env'));
 // ---------------------------------------------------------------------------
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || '0.0.0.0';
+// Behind a hosting proxy (Render, Railway...) every request comes from the proxy: use the visitor's
+// address from X-Forwarded-For instead. The proxy appends it last, so earlier entries (which a
+// visitor could fake) are ignored. Only enabled with TRUST_PROXY=1.
+const TRUST_PROXY = process.env.TRUST_PROXY === '1' || process.env.RENDER === 'true';
+function clientIp(req) {
+  if (TRUST_PROXY) {
+    const fwd = String(req.headers['x-forwarded-for'] || '').split(',').map((x) => x.trim()).filter(Boolean);
+    if (fwd.length) return fwd[fwd.length - 1];
+  }
+  return req.socket.remoteAddress;
+}
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
@@ -517,7 +528,7 @@ route('GET', '/config', () => ({
 
 // --- Auth ---------------------------------------------------------------
 route('POST', '/auth/register', ({ req, body }) => {
-  limit(`auth:${req.socket.remoteAddress}`, 20, 10 * 60 * 1000, 'Too many attempts. Please wait a few minutes.');
+  limit(`auth:${clientIp(req)}`, 20, 10 * 60 * 1000, 'Too many attempts. Please wait a few minutes.');
   const username = String(body.username || '').trim().toLowerCase();
   if (!USERNAME_RE.test(username)) fail(400, 'Username must be 3–20 characters: letters, numbers or underscores.');
   if (findUserByName(username)) fail(409, 'That username is already taken.');
@@ -533,7 +544,7 @@ route('POST', '/auth/register', ({ req, body }) => {
 });
 
 route('POST', '/auth/login', ({ req, body }) => {
-  limit(`auth:${req.socket.remoteAddress}`, 20, 10 * 60 * 1000, 'Too many attempts. Please wait a few minutes.');
+  limit(`auth:${clientIp(req)}`, 20, 10 * 60 * 1000, 'Too many attempts. Please wait a few minutes.');
   const user = findUserByName(body.username);
   const password = typeof body.password === 'string' ? body.password : '';
   const ok = user && checkPassword(user, password);
@@ -711,7 +722,7 @@ route('POST', '/feedback', ({ req, body }) => {
   if (!me && !email && kind !== 'report') fail(400, 'Please enter your email so we can reply.');
   const message = text(body.message, { name: 'Message', min: 10, max: 2000 });
   const channel = body.channel ? channelOrFail(body.channel).id : null;
-  limit(`feedback:${req.socket.remoteAddress}`, 5, 10 * 60 * 1000, 'You sent several messages already. Please try again later.');
+  limit(`feedback:${clientIp(req)}`, 5, 10 * 60 * 1000, 'You sent several messages already. Please try again later.');
   const item = { id: newId(8), kind, userId: me ? me.id : null, name, subject, email, message, channel, createdAt: now() };
   db.feedback.push(item);
   save();
@@ -1468,8 +1479,12 @@ async function start() {
       db = await SUPABASE.load(emptyDb());
     } catch (e) {
       console.error(`Could not load data from Supabase: ${e.message}`);
-      console.error('Check SUPABASE_URL and the secret key in .env, and that you ran supabase/schema.sql in the SQL Editor.');
-      process.exit(1);
+      console.error(/permission denied/i.test(e.message)
+        ? 'The server may not use the tables yet. Run the latest supabase/schema.sql again in the Supabase SQL Editor (it grants access to the secret key), then restart.'
+        : 'Check SUPABASE_URL and the secret key in .env, and that you ran supabase/schema.sql in the SQL Editor.');
+      // Exit on the next tick: exiting while network handles are closing crashes Node on Windows.
+      setTimeout(() => process.exit(1), 100);
+      return;
     }
     console.log(`Database: Supabase (${SUPABASE.host}) — ${Object.keys(db.users).length} users loaded`);
   } else {

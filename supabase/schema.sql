@@ -114,3 +114,9 @@ alter table public.subscriptions  enable row level security;
 alter table public.posts          enable row level security;
 alter table public.streams        enable row level security;
 alter table public.feedback       enable row level security;
+
+-- Let the StreamHive server (secret key = service_role) use the tables. Newer Supabase projects
+-- no longer grant this automatically. The public anon/authenticated keys still get no access.
+grant usage on schema public to service_role;
+grant select, insert, update, delete on all tables in schema public to service_role;
+grant usage, select on all sequences in schema public to service_role;

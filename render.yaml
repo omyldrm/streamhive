@@ -1,0 +1,19 @@
+# Render Blueprint: runs the real StreamHive server (accounts, live streaming, chat) on Render.
+# Render dashboard -> New -> Blueprint -> pick this GitHub repo. It asks for the two Supabase values.
+services:
+  - type: web
+    name: streamhive
+    runtime: node
+    plan: free
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /api/config
+    autoDeploy: true
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      # Render's disk is wiped on every restart, so the data must live in Supabase.
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SECRET_KEY
+        sync: false
