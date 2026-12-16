@@ -5,7 +5,7 @@
  * - Serves the web app from /public
  * - JSON REST API under /api
  * - Server-Sent Events (/api/events) for chat, alerts and WebRTC signalling
- * - Data persisted to data/db.json
+ * - Data persisted to data/db.json, or to Supabase (PostgreSQL) when SUPABASE_URL is set — see supabase/
  *
  * Video travels peer-to-peer (WebRTC) from the streamer's browser to each viewer,
  * so no broadcasting software (OBS) and no media server are required.
@@ -17,6 +17,25 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
+// Settings can live in a .env file next to this one (KEY=value per line). Real environment variables win.
+function loadEnvFile(file) {
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch {
+    return;
+  }
+  for (const line of text.split(/\r?\n/)) {
+    if (/^\s*(#|$)/.test(line)) continue;
+    const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line);
+    if (!m) continue;
+    let value = m[2];
+    if (/^(['"]).*\1$/.test(value)) value = value.slice(1, -1);
+    if (process.env[m[1]] === undefined) process.env[m[1]] = value;
+  }
+}
+loadEnvFile(path.join(__dirname, '.env'));
+
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
@@ -25,7 +44,20 @@ const HOST = process.env.HOST || '0.0.0.0';
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
+// Supabase: set SUPABASE_URL and the secret/service_role key to store data in Postgres instead of data/db.json.
+const SUPABASE_KEY = process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+const SUPABASE = process.env.SUPABASE_URL && SUPABASE_KEY
+  ? require('./supabase-store').createSupabaseStore({ url: process.env.SUPABASE_URL, key: SUPABASE_KEY })
+  : null;
 const MAX_BODY = 300 * 1024;
+// Simulcast to Twitch / YouTube / TikTok through ffmpeg (FFMPEG_PATH if it is not on the PATH).
+const { createRestreamer, PLATFORMS: RESTREAM_PLATFORMS } = require('./restream');
+const restream = createRestreamer({
+  ffmpegPath: process.env.FFMPEG_PATH || 'ffmpeg',
+  fakeScript: process.env.RESTREAM_FFMPEG_SCRIPT || null, // tests only
+  testOutputDir: process.env.RESTREAM_TEST_OUTPUT_DIR || null, // tests only: write files instead of pushing RTMP
+});
+const MAX_CHUNK = 16 * 1024 * 1024;
 
 const PLATFORM_FEE = 0.08; // 8 % commission (business model target: 8–10 %, below external donation services), includes payment processing
 // Hive Pro: optional streamer subscription ("Streamer Premium" in the business model canvas).
@@ -113,6 +145,12 @@ function save() {
   }, 250);
 }
 function flush() {
+  if (SUPABASE) {
+    return SUPABASE.sync(db).catch((e) => {
+      console.error(`Saving to Supabase failed (retrying in 5 s): ${e.message}`);
+      setTimeout(save, 5000);
+    });
+  }
   fs.mkdirSync(DATA_DIR, { recursive: true });
   const tmp = `${DB_FILE}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(db));
@@ -348,6 +386,7 @@ function endStream(streamerId) {
   const l = live.get(streamerId);
   if (!l) return;
   live.delete(streamerId);
+  restream.stop(streamerId);
   db.streams.push({
     id: newId(8), streamer: streamerId, title: l.title, category: l.category,
     startedAt: l.startedAt, endedAt: now(), peakViewers: l.peak,
@@ -538,6 +577,80 @@ route('DELETE', '/me', ({ req, body }) => {
   delete db.users[me.id];
   // Payment records are kept (without profile data) for accounting obligations.
   save();
+  return { ok: true };
+});
+
+// --- Connected platforms (simulcast destinations) -----------------------
+// Stream keys are secrets: stored server-side and only ever returned masked.
+function destinationsView(u) {
+  const d = u.destinations || {};
+  return Object.entries(RESTREAM_PLATFORMS).map(([id, p]) => {
+    const x = d[id];
+    return {
+      platform: id,
+      name: p.name,
+      defaultServer: p.defaultServer,
+      connected: !!(x && x.key && x.server),
+      enabled: !!(x && x.enabled),
+      server: x ? x.server : p.defaultServer,
+      keyHint: x && x.key ? `••••${x.key.slice(-4)}` : '',
+    };
+  });
+}
+function platformOrFail(id) {
+  if (!RESTREAM_PLATFORMS[id]) fail(404, 'Unknown platform.');
+  return id;
+}
+
+route('GET', '/me/destinations', ({ req }) => {
+  const me = requireUser(req);
+  return { platforms: destinationsView(me), simulcast: { available: restream.info.available, reason: restream.info.reason } };
+});
+
+route('PUT', '/me/destinations/:platform', ({ req, params, body }) => {
+  const me = requireUser(req);
+  const id = platformOrFail(params.platform);
+  limit(`dest:${me.id}`, 30, 60 * 1000);
+  const current = (me.destinations && me.destinations[id]) || {};
+  const server = typeof body.server === 'string' && body.server.trim() ? body.server.trim() : current.server || RESTREAM_PLATFORMS[id].defaultServer;
+  if (!/^rtmps?:\/\/[^\s]+$/.test(server) || server.length > 300) fail(400, 'The server URL must start with rtmp:// or rtmps://.');
+  const key = typeof body.key === 'string' && body.key.trim() ? body.key.trim() : current.key;
+  if (!key) fail(400, 'Paste your stream key.');
+  if (!/^\S{4,400}$/.test(key)) fail(400, 'That stream key looks wrong: it cannot contain spaces.');
+  me.destinations = { ...(me.destinations || {}), [id]: { server, key, enabled: body.enabled === undefined ? current.enabled !== false : !!body.enabled } };
+  save();
+  return { platforms: destinationsView(me) };
+});
+
+route('DELETE', '/me/destinations/:platform', ({ req, params }) => {
+  const me = requireUser(req);
+  const id = platformOrFail(params.platform);
+  if (me.destinations && me.destinations[id]) {
+    const { [id]: _removed, ...rest } = me.destinations;
+    me.destinations = rest;
+    save();
+  }
+  return { platforms: destinationsView(me) };
+});
+
+route('POST', '/restream/start', ({ req, body }) => {
+  const me = requireUser(req);
+  if (!live.has(me.id)) fail(400, 'Go live on StreamHive first.');
+  if (!restream.info.available) fail(503, restream.info.reason || 'Simulcasting is not available on this server.');
+  const wanted = Array.isArray(body.platforms) ? [...new Set(body.platforms)].filter((p) => RESTREAM_PLATFORMS[p]) : [];
+  const dests = wanted.map((p) => ({ platform: p, ...((me.destinations || {})[p] || {}) })).filter((d) => d.key && d.server);
+  if (!dests.length) fail(400, 'Connect at least one platform in Settings first.');
+  return restream.start(me.id, dests, { hd: isPro(me) });
+});
+
+route('GET', '/restream/status', ({ req }) => {
+  const me = requireUser(req);
+  return { status: restream.status(me.id) };
+});
+
+route('POST', '/restream/stop', ({ req }) => {
+  const me = requireUser(req);
+  restream.stop(me.id);
   return { ok: true };
 });
 
@@ -1042,6 +1155,20 @@ async function handle(req, res) {
 
   if (pathname === '/api/events' && req.method === 'GET') return handleEvents(req, res, url.searchParams);
 
+  if (pathname === '/api/restream/chunk' && req.method === 'POST') {
+    const me = getUser(req);
+    if (!me) return sendJson(res, 401, { error: 'Please log in first.' });
+    if (Number(req.headers['content-length'] || 0) > MAX_CHUNK) return sendJson(res, 413, { error: 'Chunk too large.' });
+    try {
+      await restream.write(me.id, String(url.searchParams.get('session') || ''), req);
+      res.writeHead(204);
+      return res.end();
+    } catch (e) {
+      req.resume();
+      return sendJson(res, e.status || 500, { error: e.message });
+    }
+  }
+
   if (pathname.startsWith('/api/')) {
     try {
       const sub = pathname.slice(4);
@@ -1083,9 +1210,6 @@ async function handle(req, res) {
 // ---------------------------------------------------------------------------
 // Start
 // ---------------------------------------------------------------------------
-loadDb();
-processRenewals();
-
 const useHttps = process.env.SSL_KEY && process.env.SSL_CERT;
 const server = useHttps
   ? https.createServer({ key: fs.readFileSync(process.env.SSL_KEY), cert: fs.readFileSync(process.env.SSL_CERT) }, handle)
@@ -1099,15 +1223,45 @@ server.on('error', (e) => {
   throw e;
 });
 
-server.listen(PORT, HOST, () => {
-  const proto = useHttps ? 'https' : 'http';
-  console.log(`StreamHive is running at ${proto}://localhost:${PORT}`);
-});
+async function start() {
+  if (SUPABASE) {
+    try {
+      db = await SUPABASE.load(emptyDb());
+    } catch (e) {
+      console.error(`Could not load data from Supabase: ${e.message}`);
+      console.error('Check SUPABASE_URL and the secret key in .env, and that you ran supabase/schema.sql in the SQL Editor.');
+      process.exit(1);
+    }
+    console.log(`Database: Supabase (${SUPABASE.host}) — ${Object.keys(db.users).length} users loaded`);
+  } else {
+    loadDb();
+    console.log(`Database: local file ${path.relative(__dirname, DB_FILE)}`);
+  }
+  processRenewals();
+  await restream.detect();
+  console.log(restream.info.available ? `Simulcast: ready (${restream.info.version})` : `Simulcast: off — ${restream.info.reason}`);
+  server.listen(PORT, HOST, () => {
+    const proto = useHttps ? 'https' : 'http';
+    console.log(`StreamHive is running at ${proto}://localhost:${PORT}`);
+  });
+}
+start();
 
-function shutdown() {
+let shuttingDown = false;
+async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  if (saveTimer) clearTimeout(saveTimer);
+  restream.stopAll();
   try {
-    if (saveTimer) clearTimeout(saveTimer);
-    flush();
+    if (SUPABASE) {
+      // Give the last changes up to 5 seconds to reach Supabase.
+      await Promise.race([SUPABASE.sync(db), new Promise((r) => setTimeout(r, 5000))]);
+    } else {
+      flush();
+    }
+  } catch (e) {
+    console.error(`Could not save the last changes: ${e.message}`);
   } finally {
     process.exit(0);
   }

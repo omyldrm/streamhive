@@ -1,4 +1,32 @@
+# Dependencies
 node_modules/
+
+# Local database (accounts, password hashes, payments) — never commit
 data/
-*.pem
+
+# Secrets: Supabase keys and other settings live in .env
 .env
+.env.*
+!.env.example
+
+# HTTPS certificates and private keys
+*.pem
+*.key
+*.crt
+
+# Supabase CLI local files (if you ever use the CLI)
+supabase/.temp/
+supabase/.branches/
+.supabase/
+
+# Logs and temporary files
+*.log
+npm-debug.log*
+*.tmp
+
+# Editor and operating system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

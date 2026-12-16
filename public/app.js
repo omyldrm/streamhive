@@ -625,6 +625,8 @@
         ])),
       );
       for (const p of this.peers.values()) this.sendState(p);
+      const rsNow = this.restream;
+      if (rsNow && !state.mock && (rsNow.videoTrack !== this.videoTrack || rsNow.audioTrack !== this.audioTrack)) this.restartRestream();
       this.attachPreview();
       emit('studio');
     },
@@ -701,8 +703,72 @@
       this.category = r.live.category;
       emit('studio');
     },
+    // ---- Simulcast: record the outgoing stream and upload it for ffmpeg to push to Twitch / YouTube / TikTok
+    restream: null,
+    async startRestream(platforms) {
+      if (!platforms.length || !this.live) return null;
+      await this.stopRestream(false);
+      const r = await api('/restream/start', { method: 'POST', body: { platforms } });
+      const rs = { id: r.session, platforms, status: r.platforms, chain: Promise.resolve(), recorder: null, stopped: false, failedUploads: 0 };
+      this.restream = rs;
+      if (!state.mock) this.startRecorder(rs);
+      emit('studio-stats');
+      return rs;
+    },
+    startRecorder(rs) {
+      const tracks = [this.videoTrack, this.audioTrack].filter(Boolean);
+      if (!tracks.length || !window.MediaRecorder) throw new Error('This browser cannot record the stream for simulcasting.');
+      const mime = ['video/webm;codecs=vp8,opus', 'video/webm;codecs=vp9,opus', 'video/webm', 'video/mp4']
+        .find((m) => MediaRecorder.isTypeSupported(m));
+      const rec = new MediaRecorder(new MediaStream(tracks), { ...(mime ? { mimeType: mime } : {}), videoBitsPerSecond: 4000000, audioBitsPerSecond: 160000 });
+      rec.ondataavailable = (e) => {
+        if (!e.data || !e.data.size || rs.stopped) return;
+        // Upload strictly in order: ffmpeg needs the bytes as one continuous file.
+        rs.chain = rs.chain.then(async () => {
+          if (rs.stopped) return;
+          const res = await fetch(`/api/restream/chunk?session=${encodeURIComponent(rs.id)}`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${state.token}`, 'Content-Type': 'application/octet-stream' },
+            body: e.data,
+          });
+          if (!res.ok) throw new Error(`upload failed (${res.status})`);
+          rs.failedUploads = 0;
+        }).catch(() => {
+          rs.failedUploads += 1;
+        });
+      };
+      rec.start(1000);
+      rs.recorder = rec;
+      rs.videoTrack = this.videoTrack;
+      rs.audioTrack = this.audioTrack;
+    },
+    async stopRestream(tellServer = true) {
+      const rs = this.restream;
+      if (!rs) return;
+      rs.stopped = true;
+      this.restream = null;
+      if (rs.recorder && rs.recorder.state !== 'inactive') {
+        try { rs.recorder.stop(); } catch { /* already stopped */ }
+      }
+      if (tellServer) await api('/restream/stop', { method: 'POST' }).catch(() => {});
+      emit('studio-stats');
+    },
+    async restartRestream() {
+      // The recorder is tied to the tracks it started with: after switching camera/screen, start a fresh recording.
+      const rs = this.restream;
+      if (!rs || !this.live || this.restarting) return;
+      this.restarting = true;
+      try {
+        await this.startRestream(rs.platforms);
+      } catch (e) {
+        toast(`Simulcast stopped: ${e.message}`, 'error');
+      } finally {
+        this.restarting = false;
+      }
+    },
     async end() {
       if (!this.live) return;
+      await this.stopRestream();
       this.live = false;
       this.stopThumbs();
       this.closeAllPeers();
@@ -716,6 +782,7 @@
     },
     reset(message) {
       if (!this.live) return;
+      this.stopRestream(false);
       this.live = false;
       this.stopThumbs();
       this.closeAllPeers();
@@ -2409,6 +2476,7 @@
             <p class="form-error" hidden></p>
             <div class="row" id="live-actions"></div>
           </form>
+          <div class="card pad simulcast" id="simulcast"><div class="muted small">Loading connected platforms…</div></div>
           <div class="card pad tips">
             <h3>Going live in 3 steps</h3>
             <ol>
@@ -2597,6 +2665,15 @@
         } else {
           await studio.goLive(title, category);
           toast("You're live! Share your channel link with your audience.", 'success');
+          const chosen = $$('#simulcast input[name=sim]:checked').map((x) => x.value);
+          if (chosen.length) {
+            try {
+              await studio.startRestream(chosen);
+              toast(`Also going live on ${chosen.map((p) => PLATFORM_INFO[p].name).join(', ')}.`, 'success');
+            } catch (e) {
+              toast(`Simulcast could not start: ${e.message}`, 'error');
+            }
+          }
         }
       } catch (err) {
         showFormError(form, err.message);
@@ -2605,6 +2682,72 @@
         renderControls();
       }
     });
+
+    // Simulcast panel: choose where else to go live
+    let dests = null;
+    let simInfo = { available: false, reason: '' };
+    function renderSimulcast() {
+      const box = $('#simulcast');
+      if (!box) return;
+      if (!dests) return;
+      const connected = dests.filter((d) => d.connected);
+      const rs = studio.restream;
+      const st = (p) => (rs && rs.status && rs.status[p]) || null;
+      const label = (p) => {
+        const x = st(p);
+        if (!x) return '';
+        if (x.state === 'live') return '<span class="sim-state live">● Live</span>';
+        if (x.state === 'failed') return `<span class="sim-state failed" title="${esc(x.message)}">✕ Failed</span>`;
+        if (x.state === 'ended') return '<span class="sim-state">Ended</span>';
+        return '<span class="sim-state">Connecting…</span>';
+      };
+      box.innerHTML = `
+        <div class="sim-head">
+          <strong>📡 Simulcast</strong>
+          <span class="muted small">${studio.live ? (rs ? `Also live on ${rs.platforms.length} platform${rs.platforms.length === 1 ? '' : 's'}` : 'Only on StreamHive') : 'Go live on more platforms at the same time'}</span>
+          <a class="small accent" href="#/settings">Manage</a>
+        </div>
+        ${!simInfo.available ? `<p class="sim-note">⚠️ ${esc(simInfo.reason || 'Simulcasting is not available on this server.')}</p>` : ''}
+        <div class="sim-chips">
+          ${dests.map((d) => (d.connected ? `
+            <label class="sim-chip sim-${d.platform}">
+              <input type="checkbox" name="sim" value="${d.platform}" ${(rs ? rs.platforms.includes(d.platform) : d.enabled) ? 'checked' : ''} ${studio.live || !simInfo.available ? 'disabled' : ''}>
+              <span class="sim-logo">${PLATFORM_INFO[d.platform].letter}</span>${esc(d.name)} ${label(d.platform)}
+            </label>` : `<a class="sim-chip off" href="#/settings"><span class="sim-logo">${PLATFORM_INFO[d.platform].letter}</span>+ Connect ${esc(d.name)}</a>`)).join('')}
+        </div>
+        ${rs ? Object.entries(rs.status || {}).filter(([, x]) => x.state === 'failed' && x.message).map(([p, x]) => `<p class="sim-note">✕ ${esc(PLATFORM_INFO[p].name)}: ${esc(x.message)}</p>`).join('') : ''}
+        ${studio.live && rs ? '<button class="btn btn-small" type="button" id="sim-stop">Stop simulcast</button>' : ''}
+        ${studio.live && !rs && connected.length && simInfo.available ? '<button class="btn btn-small" type="button" id="sim-start">Start simulcast now</button>' : ''}`;
+      const stopBtn = $('#sim-stop');
+      if (stopBtn) stopBtn.addEventListener('click', () => studio.stopRestream().then(renderSimulcast));
+      const startBtn = $('#sim-start');
+      if (startBtn) {
+        startBtn.addEventListener('click', () => run(async () => {
+          const chosen = connected.filter((d) => d.enabled).map((d) => d.platform);
+          await studio.startRestream(chosen.length ? chosen : connected.map((d) => d.platform));
+          renderSimulcast();
+        }));
+      }
+    }
+    api('/me/destinations').then((r) => {
+      if (!ctx.alive()) return;
+      dests = r.platforms;
+      simInfo = r.simulcast;
+      renderSimulcast();
+    }).catch(() => {
+      const box = $('#simulcast');
+      if (box) box.hidden = true;
+    });
+    const simPoll = setInterval(async () => {
+      if (!studio.restream || !ctx.alive()) return;
+      try {
+        const r = await api('/restream/status');
+        if (studio.restream && r.status && r.status.session === studio.restream.id) studio.restream.status = r.status.platforms;
+        renderSimulcast();
+      } catch { /* try again next time */ }
+    }, 3000);
+    ctx.cleanup(() => clearInterval(simPoll));
+    ctx.cleanup(on('studio', renderSimulcast));
 
     const chat = mountChat($('#chat'), me.username);
     $('#studio-share').addEventListener('click', () => shareChannel(me));
@@ -2767,6 +2910,83 @@
     }));
   }
 
+  const PLATFORM_INFO = {
+    twitch: {
+      name: 'Twitch', letter: 'T',
+      help: '<ol><li>Open <strong>Twitch → Creator Dashboard → Settings → Stream</strong>.</li><li>Under <strong>Primary Stream key</strong>, press <strong>Copy</strong>.</li><li>Paste it here. Keep the server as it is.</li></ol>',
+    },
+    youtube: {
+      name: 'YouTube', letter: 'Y',
+      help: '<ol><li>Open <strong>YouTube Studio → Create → Go live → Stream</strong>.</li><li>Copy the <strong>Stream key</strong> (keep the server <code>rtmp://a.rtmp.youtube.com/live2</code>).</li><li>The first time, YouTube can take up to 24 hours to enable live streaming for your channel.</li></ol>',
+    },
+    tiktok: {
+      name: 'TikTok', letter: 'T',
+      help: '<ol><li>TikTok only gives a stream key to accounts with <strong>LIVE access</strong> (check <strong>LIVE Center</strong> in the TikTok app or on tiktok.com).</li><li>Copy both the <strong>Server URL</strong> and the <strong>Stream key</strong> and paste them here.</li><li>TikTok often creates a <strong>new key for every stream</strong>: paste the new key here before going live.</li></ol>',
+    },
+  };
+
+  async function loadPlatforms() {
+    const list = $('#platform-list');
+    if (!list) return;
+    let r;
+    try {
+      r = await api('/me/destinations');
+    } catch (e) {
+      list.innerHTML = `<p class="form-error">${esc(e.message)}</p>`;
+      return;
+    }
+    if (!$('#platform-list')) return;
+    list.innerHTML = `
+      ${r.simulcast && !r.simulcast.available ? `<p class="sim-note">⚠️ ${esc(r.simulcast.reason)} You can already connect your platforms.</p>` : ''}
+      ${r.platforms.map((d) => `
+        <form class="dest-card dest-${d.platform} form" data-platform="${d.platform}" novalidate>
+          <div class="dest-head">
+            <span class="sim-logo big">${PLATFORM_INFO[d.platform].letter}</span>
+            <div class="grow"><strong>${esc(d.name)}</strong><small class="muted">${d.connected ? `Connected · key ${esc(d.keyHint)}` : 'Not connected'}</small></div>
+            <span class="dest-state ${d.connected ? 'on' : ''}">${d.connected ? '✓ Connected' : 'Off'}</span>
+          </div>
+          <label>Server URL<input name="server" value="${esc(d.server || '')}" placeholder="${d.platform === 'tiktok' ? 'rtmp://… (from TikTok LIVE Center)' : esc(d.defaultServer)}" autocomplete="off" spellcheck="false"></label>
+          <label>Stream key<input name="key" type="password" autocomplete="off" spellcheck="false" placeholder="${d.connected ? 'Saved — paste a new key to replace it' : 'Paste your stream key'}"></label>
+          <label class="check"><input type="checkbox" name="enabled" ${d.connected ? (d.enabled ? 'checked' : '') : 'checked'}><span>Go live here by default</span></label>
+          <details class="dest-help"><summary>Where do I find my ${esc(d.name)} stream key?</summary>${PLATFORM_INFO[d.platform].help}</details>
+          <p class="form-error" hidden></p>
+          <div class="row">
+            <button class="btn btn-primary btn-small" type="submit">${d.connected ? 'Save changes' : `Connect ${esc(d.name)}`}</button>
+            ${d.connected ? '<button class="btn btn-ghost btn-small" type="button" data-disconnect>Disconnect</button>' : ''}
+          </div>
+        </form>`).join('')}
+      <p class="muted small">🔒 Stream keys are stored on the StreamHive server and are never shown again in full. Anyone with your key can stream to your channel, so never share it.</p>`;
+    $$('.dest-card', list).forEach((f) => {
+      const platform = f.dataset.platform;
+      f.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        showFormError(f, '');
+        setBusy(f, true);
+        try {
+          await api(`/me/destinations/${platform}`, { method: 'PUT', body: { server: f.server.value, key: f.key.value, enabled: f.enabled.checked } });
+          toast(`${PLATFORM_INFO[platform].name} is connected.`, 'success');
+          loadPlatforms();
+        } catch (err) {
+          setBusy(f, false);
+          showFormError(f, err.message);
+        }
+      });
+      const dis = $('[data-disconnect]', f);
+      if (dis) {
+        dis.addEventListener('click', async () => {
+          if (!window.confirm(`Disconnect ${PLATFORM_INFO[platform].name}? Your stream key is removed from StreamHive.`)) return;
+          try {
+            await api(`/me/destinations/${platform}`, { method: 'DELETE' });
+            toast(`${PLATFORM_INFO[platform].name} disconnected.`);
+            loadPlatforms();
+          } catch (err) {
+            toast(err.message, 'error');
+          }
+        });
+      }
+    });
+  }
+
   async function pageSettings() {
     if (!state.me) return loginWall('Settings', 'Log in to edit your profile.');
     const me = state.me;
@@ -2780,6 +3000,11 @@
           <p class="form-error" hidden></p>
           <button class="btn btn-primary" type="submit">Save</button>
         </form>
+        <section class="card pad platforms" id="platforms">
+          <h3>📡 Connected platforms</h3>
+          <p class="muted small">Link Twitch, YouTube and TikTok to go live on them at the same time as on StreamHive (simulcast). You choose per stream where to go live.</p>
+          <div id="platform-list"><div class="loading">Loading…</div></div>
+        </section>
         <form class="card pad form danger-zone" id="delete-form" novalidate>
           <h3>Delete account</h3>
           <p class="muted small">This permanently deletes your profile, channel, follows and community posts, and stops your monthly support. Payment records are kept without your profile details, as required by accounting law. This cannot be undone.</p>
@@ -2788,6 +3013,7 @@
           <button class="btn btn-danger" type="submit">Delete my account</button>
         </form>
       </section>`;
+    loadPlatforms();
     const del = $('#delete-form');
     del.addEventListener('submit', async (e) => {
       e.preventDefault();

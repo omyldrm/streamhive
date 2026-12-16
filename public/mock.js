@@ -85,6 +85,7 @@ window.StreamHiveMock = (() => {
 
   let hooks = { emit: () => {}, isLive: () => false };
   let liveMe = null;
+  let simulcast = null;
   const tickers = new Map();
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const rnd = (a) => a[Math.floor(Math.random() * a.length)];
@@ -462,6 +463,52 @@ window.StreamHiveMock = (() => {
       const pid = decodeURIComponent(m[1]);
       for (const k of Object.keys(st.posts)) st.posts[k] = st.posts[k].filter((x) => x.id !== pid);
       persist();
+      return { ok: true };
+    }
+    // Connected platforms + simulcast (simulated in demo mode)
+    const DEST = { twitch: ['Twitch', 'rtmp://live.twitch.tv/app'], youtube: ['YouTube', 'rtmp://a.rtmp.youtube.com/live2'], tiktok: ['TikTok', ''] };
+    const destView = () => Object.entries(DEST).map(([id, [name, def]]) => {
+      const x = (st.destinations || {})[id];
+      return { platform: id, name, defaultServer: def, connected: !!x, enabled: !!(x && x.enabled), server: x ? x.server : def, keyHint: x ? `••••${x.key.slice(-4)}` : '' };
+    });
+    if (p === '/me/destinations' && method === 'GET') {
+      requireMe();
+      return { platforms: destView(), simulcast: { available: true, reason: '' } };
+    }
+    if ((m = /^\/me\/destinations\/([a-z]+)$/.exec(p))) {
+      requireMe();
+      const id = m[1];
+      if (!DEST[id]) fail('Unknown platform.');
+      st.destinations = st.destinations || {};
+      if (method === 'DELETE') {
+        delete st.destinations[id];
+      } else {
+        const cur = st.destinations[id] || {};
+        const server = String(b.server || '').trim() || cur.server || DEST[id][1];
+        if (!/^rtmps?:\/\/\S+$/.test(server)) fail('The server URL must start with rtmp:// or rtmps://.');
+        const key = String(b.key || '').trim() || cur.key;
+        if (!key) fail('Paste your stream key.');
+        if (!/^\S{4,400}$/.test(key)) fail('That stream key looks wrong: it cannot contain spaces.');
+        st.destinations[id] = { server, key, enabled: b.enabled === undefined ? true : !!b.enabled };
+      }
+      persist();
+      return { platforms: destView() };
+    }
+    if (p === '/restream/start') {
+      requireMe();
+      if (!liveMe) fail('Go live on StreamHive first.');
+      const platforms = (b.platforms || []).filter((x) => (st.destinations || {})[x]);
+      if (!platforms.length) fail('Connect at least one platform in Settings first.');
+      simulcast = { id: id(), platforms, startedAt: Date.now() };
+      return { session: simulcast.id, startedAt: simulcast.startedAt, bytes: 0, platforms: Object.fromEntries(platforms.map((x) => [x, { state: 'connecting', message: '' }])) };
+    }
+    if (p === '/restream/status') {
+      if (!simulcast || !liveMe) return { status: null };
+      const ready = Date.now() - simulcast.startedAt > 2500;
+      return { status: { session: simulcast.id, startedAt: simulcast.startedAt, bytes: 0, platforms: Object.fromEntries(simulcast.platforms.map((x) => [x, { state: ready ? 'live' : 'connecting', message: '' }])) } };
+    }
+    if (p === '/restream/stop') {
+      simulcast = null;
       return { ok: true };
     }
     if (p === '/feedback') {

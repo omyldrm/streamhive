@@ -11,6 +11,8 @@ const crypto = require('node:crypto');
 const PORT = 3900 + Math.floor(Math.random() * 1000);
 const BASE = `http://127.0.0.1:${PORT}`;
 const DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'streamhive-test-'));
+const RESTREAM_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'streamhive-restream-'));
+const { ffmpegArgs, ingestUrl, teeEscape } = require('../restream');
 let server;
 
 async function call(method, url, { token, body } = {}) {
@@ -80,7 +82,12 @@ function openEvents(token) {
 
 before(async () => {
   server = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
-    env: { ...process.env, PORT: String(PORT), HOST: '127.0.0.1', DATA_DIR },
+    // SUPABASE_URL is blanked so tests never touch a real Supabase project configured in .env
+    env: {
+      ...process.env, PORT: String(PORT), HOST: '127.0.0.1', DATA_DIR, SUPABASE_URL: '',
+      // Simulcast runs against a stand-in for ffmpeg that writes files instead of pushing RTMP.
+      RESTREAM_FFMPEG_SCRIPT: path.join(__dirname, 'fake-ffmpeg.js'), RESTREAM_TEST_OUTPUT_DIR: RESTREAM_DIR,
+    },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
   await new Promise((resolve, reject) => {
@@ -154,6 +161,68 @@ test('full streamer / viewer flow', async () => {
   const vj = await aEv.waitFor('viewer-joined');
   assert.equal(vj.data.peerId, bHello.data.peerId);
   await bEv.waitFor('live', (d) => d.title === 'My first stream');
+
+  // --- Simulcast: connected platforms (stream keys never come back in full) ---
+  assert.equal((await call('PUT', '/api/me/destinations/twitch', { token: alice.token, body: { key: 'has a space' } })).status, 400);
+  assert.equal((await call('PUT', '/api/me/destinations/twitch', { token: alice.token, body: { server: 'http://nope', key: 'live_1' } })).status, 400);
+  assert.equal((await call('PUT', '/api/me/destinations/myspace', { token: alice.token, body: { key: 'live_1' } })).status, 404);
+  const tw = await call('PUT', '/api/me/destinations/twitch', { token: alice.token, body: { key: 'live_123456_secretTWITCHkey' } });
+  assert.equal(tw.status, 200);
+  const twView = tw.data.platforms.find((p) => p.platform === 'twitch');
+  assert.equal(twView.connected, true);
+  assert.equal(twView.server, 'rtmp://live.twitch.tv/app');
+  assert.equal(twView.keyHint, '••••Hkey');
+  assert.equal(JSON.stringify(tw.data).includes('secretTWITCHkey'), false);
+  await call('PUT', '/api/me/destinations/youtube', { token: alice.token, body: { key: 'abcd-efgh-ijkl-mnop' } });
+  await call('PUT', '/api/me/destinations/tiktok', { token: alice.token, body: { server: 'rtmp://push.example-tiktok.com/game/', key: 'stream-77?expire=1&sign=x' } });
+  const dests = await call('GET', '/api/me/destinations', { token: alice.token });
+  assert.equal(dests.data.platforms.filter((p) => p.connected).length, 3);
+  assert.equal(dests.data.simulcast.available, true);
+  assert.equal((await call('GET', '/api/channels/alice')).data.user.destinations, undefined); // never public
+
+  // --- Simulcast: go live on StreamHive + Twitch + YouTube + TikTok ---
+  assert.equal((await call('POST', '/api/restream/start', { token: bob.token, body: { platforms: ['twitch'] } })).status, 400); // bob is not live
+  const sim = await call('POST', '/api/restream/start', { token: alice.token, body: { platforms: ['twitch', 'youtube', 'tiktok'] } });
+  assert.equal(sim.status, 200);
+  assert.deepEqual(Object.keys(sim.data.platforms), ['twitch', 'youtube', 'tiktok']);
+  const upload = async (bytes, session = sim.data.session, token = alice.token) => (await fetch(`${BASE}/api/restream/chunk?session=${session}`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/octet-stream' }, body: bytes,
+  })).status;
+  assert.equal(await upload(Buffer.from('chunk-1-')), 204);
+  assert.equal(await upload(Buffer.from('chunk-2')), 204);
+  assert.equal(await upload(Buffer.from('x'), 'wrong-session'), 404);
+  assert.equal(await upload(Buffer.from('x'), sim.data.session, bob.token), 404); // not bob's session
+  let simStatus;
+  for (let i = 0; i < 40; i++) {
+    simStatus = (await call('GET', '/api/restream/status', { token: alice.token })).data.status;
+    if (simStatus.platforms.twitch.state === 'live' && simStatus.platforms.tiktok.state === 'failed') break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.equal(simStatus.platforms.twitch.state, 'live');
+  assert.equal(simStatus.platforms.youtube.state, 'live');
+  assert.equal(simStatus.platforms.tiktok.state, 'failed'); // one platform failing does not stop the others
+  assert.match(simStatus.platforms.tiktok.message, /Input\/output error/);
+  assert.equal(simStatus.bytes, 15);
+  assert.equal(fs.readFileSync(path.join(RESTREAM_DIR, 'twitch.flv'), 'utf8'), 'chunk-1-chunk-2');
+  assert.equal(fs.readFileSync(path.join(RESTREAM_DIR, 'youtube.flv'), 'utf8'), 'chunk-1-chunk-2');
+  const usedArgs = JSON.parse(fs.readFileSync(path.join(RESTREAM_DIR, 'ffmpeg-args.json'), 'utf8'));
+  assert.ok(usedArgs.includes('libx264') && usedArgs.includes('aac') && usedArgs.includes('+global_header') && usedArgs.includes('tee'));
+
+  // the real (non-test) command pushes to each platform's RTMP ingest with the key, escaped for ffmpeg's tee muxer
+  assert.equal(ingestUrl({ server: 'rtmp://live.twitch.tv/app/', key: 'live_1' }), 'rtmp://live.twitch.tv/app/live_1');
+  assert.equal(teeEscape('rtmp://x/a|b[c]'), 'rtmp://x/a\\|b\\[c\\]');
+  const real = ffmpegArgs(['rtmp://live.twitch.tv/app/live_1', 'rtmp://a.rtmp.youtube.com/live2/abcd'], { hd: true });
+  assert.equal(real[real.length - 1], '[f=flv:flvflags=no_duration_filesize:onfail=ignore]rtmp://live.twitch.tv/app/live_1|[f=flv:flvflags=no_duration_filesize:onfail=ignore]rtmp://a.rtmp.youtube.com/live2/abcd');
+  assert.ok(real.join(' ').includes('scale=w=1920:h=1080')); // Hive Pro streams in HD
+
+  assert.equal((await call('POST', '/api/restream/stop', { token: alice.token })).status, 200);
+  assert.equal((await call('GET', '/api/restream/status', { token: alice.token })).data.status, null);
+  assert.equal(await upload(Buffer.from('late')), 404);
+  // disconnecting removes the key
+  const dis = await call('DELETE', '/api/me/destinations/tiktok', { token: alice.token });
+  assert.equal(dis.data.platforms.find((p) => p.platform === 'tiktok').connected, false);
+  // simulcast stops automatically when the stream ends (checked again below after stopping the stream)
+  assert.equal((await call('POST', '/api/restream/start', { token: alice.token, body: { platforms: ['twitch'] } })).status, 200);
 
   const streams = await call('GET', '/api/streams');
   assert.equal(streams.data.streams.length, 1);
@@ -258,6 +327,7 @@ test('full streamer / viewer flow', async () => {
   await call('POST', '/api/rooms/join', { body: { clientId: bEv.clientId, streamer: 'alice' } });
   assert.equal((await call('POST', '/api/streams/stop', { token: alice.token })).status, 200);
   await bEv.waitFor('offline', (d) => d.streamer === 'alice');
+  assert.equal((await call('GET', '/api/restream/status', { token: alice.token })).data.status, null); // simulcast ended with the stream
   assert.equal((await call('GET', '/api/streams')).data.streams.length, 0);
   const dash2 = await call('GET', '/api/me/dashboard', { token: alice.token });
   assert.equal(dash2.data.streams.length, 1);
