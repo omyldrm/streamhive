@@ -95,6 +95,19 @@ Good to know:
 - **Supabase:** stream keys are saved in the `destinations` column of `users`. If you created your tables before this feature, run `supabase/schema.sql` again (it adds the column safely).
 - **Later:** "Connect with Twitch/YouTube" buttons (OAuth) could fetch stream keys automatically and sync titles. That needs a developer app registered with each platform.
 
+### Total viewers across platforms
+
+While you simulcast, the studio shows **Total viewers right now** with a breakdown per platform (StreamHive, Twitch, YouTube, TikTok) and a bar showing each platform's share. The player bar shows the same total. Before going live, you choose in the studio's **📡 Simulcast** panel where the stream goes; the choice is shown next to the Go live button ("Goes live on: StreamHive · Twitch · YouTube") and remembered for next time.
+
+The numbers come from each platform's official API (`platform-stats.js`, refreshed about every 15–20 seconds):
+
+- **StreamHive:** always live, no setup.
+- **Twitch:** register a free app at [dev.twitch.tv/console](https://dev.twitch.tv/console) (**Register Your Application**, OAuth redirect `http://localhost`, category *Website Integration*). Put the **Client ID** and a new **Client Secret** in `.env` as `TWITCH_CLIENT_ID` and `TWITCH_CLIENT_SECRET`. In **Settings → Connected platforms**, fill in your **Twitch username**.
+- **YouTube:** in [Google Cloud Console](https://console.cloud.google.com), create a project, enable **YouTube Data API v3**, and create an **API key** (**Credentials → Create credentials → API key**). Put it in `.env` as `YOUTUBE_API_KEY`, and fill in your **YouTube channel** (`@handle`) in Settings. Finding the live video uses part of the free daily quota, so StreamHive looks it up once and then only reads the viewer count. A count can take a minute to appear after you go live, and shows "count hidden" if you hide it on YouTube.
+- **TikTok:** TikTok has no public API for live viewer counts, so it shows "—". Check the TikTok app for those.
+
+Platforms that can't be counted (not set up, failed, or TikTok) show "—" and are left out of the total; the card then says "some can't be counted".
+
 ### Using Supabase as the database
 
 By default StreamHive saves everything in `data/db.json`. To use a Supabase (PostgreSQL) database instead:
@@ -138,6 +151,7 @@ server.js          Node.js server (zero dependencies)
                    • JSON file storage in data/db.json, or Supabase when configured
 supabase-store.js  Supabase (PostgreSQL) storage via Supabase's REST API
 restream.js        Simulcast: pipes the studio's recording into ffmpeg -> RTMP to Twitch / YouTube / TikTok
+platform-stats.js  Live viewer counts from the Twitch and YouTube APIs (cached)
 supabase/schema.sql  Tables for Supabase — run once in the SQL Editor
 .env.example       Settings template (copy to .env)
 test/api.test.js   End-to-end API test

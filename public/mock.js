@@ -469,7 +469,7 @@ window.StreamHiveMock = (() => {
     const DEST = { twitch: ['Twitch', 'rtmp://live.twitch.tv/app'], youtube: ['YouTube', 'rtmp://a.rtmp.youtube.com/live2'], tiktok: ['TikTok', ''] };
     const destView = () => Object.entries(DEST).map(([id, [name, def]]) => {
       const x = (st.destinations || {})[id];
-      return { platform: id, name, defaultServer: def, connected: !!x, enabled: !!(x && x.enabled), server: x ? x.server : def, keyHint: x ? `••••${x.key.slice(-4)}` : '' };
+      return { platform: id, name, defaultServer: def, connected: !!x, enabled: !!(x && x.enabled), server: x ? x.server : def, keyHint: x ? `••••${x.key.slice(-4)}` : '', channel: (x && x.channel) || '', viewerCounts: id === 'tiktok' ? 'unavailable' : 'ready' };
     });
     if (p === '/me/destinations' && method === 'GET') {
       requireMe();
@@ -489,7 +489,8 @@ window.StreamHiveMock = (() => {
         const key = String(b.key || '').trim() || cur.key;
         if (!key) fail('Paste your stream key.');
         if (!/^\S{4,400}$/.test(key)) fail('That stream key looks wrong: it cannot contain spaces.');
-        st.destinations[id] = { server, key, enabled: b.enabled === undefined ? true : !!b.enabled };
+        const channel = typeof b.channel === 'string' ? b.channel.trim() : cur.channel || '';
+        st.destinations[id] = { server, key, channel, enabled: b.enabled === undefined ? true : !!b.enabled };
       }
       persist();
       return { platforms: destView() };
@@ -506,6 +507,23 @@ window.StreamHiveMock = (() => {
       if (!simulcast || !liveMe) return { status: null };
       const ready = Date.now() - simulcast.startedAt > 2500;
       return { status: { session: simulcast.id, startedAt: simulcast.startedAt, bytes: 0, platforms: Object.fromEntries(simulcast.platforms.map((x) => [x, { state: ready ? 'live' : 'connecting', message: '' }])) } };
+    }
+    if (p === '/me/audience') {
+      requireMe();
+      const streamhive = liveMe ? liveMe.viewers : 0;
+      const platforms = {};
+      if (simulcast && liveMe) {
+        const mins = (Date.now() - simulcast.startedAt) / 60000;
+        const grow = (base) => Math.round(base * Math.min(1, 0.25 + mins / 3) + Math.random() * 3);
+        for (const x of simulcast.platforms) {
+          const ch = ((st.destinations || {})[x] || {}).channel;
+          if (x === 'tiktok') platforms[x] = { state: 'unavailable', viewers: null, message: "TikTok doesn't share live viewer counts with other apps." };
+          else if (!ch) platforms[x] = { state: 'missing-channel', viewers: null, message: 'Add your username in Settings.' };
+          else platforms[x] = { state: 'ok', viewers: grow(x === 'twitch' ? 48 : 23) };
+        }
+      }
+      const counted = Object.values(platforms).filter((x) => typeof x.viewers === 'number');
+      return { live: !!liveMe, streamhive, platforms, total: streamhive + counted.reduce((a, x) => a + x.viewers, 0), partial: counted.length < Object.keys(platforms).length, updatedAt: Date.now() };
     }
     if (p === '/restream/stop') {
       simulcast = null;

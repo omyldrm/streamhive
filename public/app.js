@@ -195,15 +195,16 @@
   // =========================================================================
   // WebRTC
   // =========================================================================
-  function createPeer(remote) {
+  function createPeer(remote, oid) {
     const pc = new RTCPeerConnection({ iceServers: state.config.iceServers });
     const pending = [];
     pc.onicecandidate = (e) => {
-      if (e.candidate) sendSignal(remote, { type: 'candidate', candidate: e.candidate.toJSON() });
+      if (e.candidate) sendSignal(remote, { type: 'candidate', candidate: e.candidate.toJSON(), oid });
     };
     return {
       pc,
       remote,
+      oid,
       async addCandidate(c) {
         if (!c) return;
         if (pc.remoteDescription) {
@@ -272,13 +273,13 @@
       b.hidden = !this.bubbleWanted || !t || t.muted || t.readyState === 'ended';
       if (!b.hidden) b.play().catch(() => {});
     },
-    async onOffer(from, sdp, bubbleId) {
+    async onOffer(from, sdp, bubbleId, oid) {
       if (!this.video) return;
       this.close();
       this.bubbleId = bubbleId || null;
       this.bubbleTrack = null;
       this.bubbleWanted = false;
-      const p = createPeer(from);
+      const p = createPeer(from, oid);
       this.peer = p;
       // Small control channel from the streamer: is the camera bubble on?
       p.pc.ondatachannel = (e) => {
@@ -310,14 +311,14 @@
         await p.setRemote({ type: 'offer', sdp });
         const answer = await p.pc.createAnswer();
         await p.pc.setLocalDescription(answer);
-        sendSignal(from, { type: 'answer', sdp: p.pc.localDescription.sdp });
+        sendSignal(from, { type: 'answer', sdp: p.pc.localDescription.sdp, oid });
       } catch (e) {
         console.error('Could not answer stream offer', e);
         if (this.peer === p && this.hooks.onState) this.hooks.onState('failed');
       }
     },
-    onCandidate(from, candidate) {
-      if (this.peer && this.peer.remote === from) this.peer.addCandidate(candidate);
+    onCandidate(from, candidate, oid) {
+      if (this.peer && this.peer.remote === from && (oid === undefined || oid === this.peer.oid)) this.peer.addCandidate(candidate);
     },
   };
 
@@ -705,6 +706,8 @@
     },
     // ---- Simulcast: record the outgoing stream and upload it for ffmpeg to push to Twitch / YouTube / TikTok
     restream: null,
+    simChoice: null, // Set of platforms ticked for the next stream (chosen before going live, remembered)
+    audience: null, // last /me/audience answer: viewers per platform
     async startRestream(platforms) {
       if (!platforms.length || !this.live) return null;
       await this.stopRestream(false);
@@ -768,6 +771,7 @@
     },
     async end() {
       if (!this.live) return;
+      this.audience = null;
       await this.stopRestream();
       this.live = false;
       this.stopThumbs();
@@ -803,7 +807,8 @@
     async onViewerJoined(peerId) {
       if (!this.live) return;
       this.closePeer(peerId);
-      const p = createPeer(peerId);
+      this.offerSeq = (this.offerSeq || 0) + 1;
+      const p = createPeer(peerId, this.offerSeq);
       const { pc } = p;
       p.videoSender = pc.addTransceiver(this.videoTrack || 'video', {
         direction: 'sendonly',
@@ -826,7 +831,7 @@
       try {
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
-        sendSignal(peerId, { type: 'offer', sdp: pc.localDescription.sdp, bubble: this.bubbleStream.id });
+        sendSignal(peerId, { type: 'offer', sdp: pc.localDescription.sdp, bubble: this.bubbleStream.id, oid: p.oid });
       } catch (e) {
         console.error('Could not create offer', e);
         this.closePeer(peerId);
@@ -838,9 +843,10 @@
         p.dc.send(JSON.stringify({ bubble: !!(this.source === 'screen' && this.bubbleTrack) }));
       } catch { /* channel closing */ }
     },
-    async onAnswer(from, sdp) {
+    async onAnswer(from, sdp, oid) {
       const p = this.peers.get(from);
       if (!p) return;
+      if (oid !== undefined && oid !== p.oid) return; // answer to an older handshake: ignore it
       try {
         await p.setRemote({ type: 'answer', sdp });
       } catch (e) {
@@ -878,12 +884,15 @@
   // Route incoming signals to the right side.
   on('signal', ({ from, data }) => {
     if (!data || typeof data !== 'object') return;
-    if (data.type === 'answer') studio.onAnswer(from, data.sdp);
-    else if (data.type === 'offer') viewer.onOffer(from, data.sdp, data.bubble);
+    if (data.type === 'answer') studio.onAnswer(from, data.sdp, data.oid);
+    else if (data.type === 'offer') viewer.onOffer(from, data.sdp, data.bubble, data.oid);
     else if (data.type === 'candidate') {
       const p = studio.peers.get(from);
-      if (p) p.addCandidate(data.candidate);
-      else viewer.onCandidate(from, data.candidate);
+      if (p) {
+        if (data.oid === undefined || data.oid === p.oid) p.addCandidate(data.candidate);
+      } else {
+        viewer.onCandidate(from, data.candidate, data.oid);
+      }
     }
   });
   on('viewer-joined', ({ peerId }) => studio.onViewerJoined(peerId));
@@ -2146,6 +2155,7 @@
     let connected = false;
     let tab = 'about';
     let connectTimer = null;
+    let autoRetried = false;
 
     const isMine = () => !!(state.me && state.me.id === ch.user.id);
 
@@ -2180,13 +2190,25 @@
         setOverlay(`<div class="demo-stream"><img src="${esc(liveNow.thumbnail || '')}" alt=""><span class="demo-label">Demo stream · sample content</span></div>`);
       } else if (!connected) {
         setOverlay('<div class="overlay-box"><div class="spinner"></div><p>Connecting to the stream…</p></div>');
+        // Nothing playing after 6 s: quietly try once more; after that, show a Try again button.
         connectTimer = setTimeout(() => {
-          if (!connected && liveNow) {
-            setOverlay('<div class="overlay-box"><p>Still connecting…</p><p class="muted small">The streamer\'s connection may be slow or blocked by a network firewall.</p><button class="btn btn-primary" id="retry" type="button">Try again</button></div>');
-            $('#retry').addEventListener('click', retry);
+          if (connected || !liveNow) return;
+          if (!autoRetried) {
+            autoRetried = true;
+            retry();
+            return;
           }
-        }, 15000);
+          setOverlay('<div class="overlay-box"><p>Still connecting…</p><p class="muted small">The streamer\'s connection may be slow or blocked by a network firewall.</p><button class="btn btn-primary" id="retry" type="button">Try again</button></div>');
+          $('#retry').addEventListener('click', retry);
+        }, autoRetried ? 15000 : 6000);
       }
+      renderBar();
+    }
+    function markPlaying() {
+      if (!liveNow || connected || (isMine() && studio.live) || state.mock) return;
+      connected = true;
+      clearTimeout(connectTimer);
+      setOverlay('');
       renderBar();
     }
     function retry() {
@@ -2340,19 +2362,16 @@
       else if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
     });
 
+    // "Connected" means a picture or sound is really playing, not just that a track was announced.
+    video.addEventListener('loadeddata', markPlaying);
+    video.addEventListener('resize', markPlaying);
     viewer.attach(video, {
       onTrack() {
-        if (!liveNow) return;
-        connected = true;
-        clearTimeout(connectTimer);
-        setOverlay('');
         renderBar();
       },
       onState(s) {
-        if (s === 'connected') {
-          connected = true;
-          clearTimeout(connectTimer);
-          setOverlay('');
+        if (s === 'connected' && video.readyState >= 2) {
+          markPlaying();
         } else if ((s === 'failed' || s === 'disconnected') && liveNow) {
           connected = false;
           setOverlay('<div class="overlay-box"><p>Connection to the stream was interrupted.</p><button class="btn btn-primary" id="retry" type="button">Reconnect</button></div>');
@@ -2454,6 +2473,7 @@
               <span id="st-earned" class="earned"></span>
             </div>
           </div>
+          <div class="audience" id="audience" hidden></div>
           <div id="preset-slot"></div>
           <div class="controls" id="controls">
             <button class="ctrl" type="button" data-act="camera">📷<span>Camera</span></button>
@@ -2602,7 +2622,7 @@
       const actions = $('#live-actions');
       actions.innerHTML = studio.live
         ? '<button class="btn" type="submit">Update title</button><button class="btn btn-danger" type="button" id="end-btn">End stream</button>'
-        : `<button class="btn btn-primary btn-lg" type="submit" ${studio.hasMedia() ? '' : 'disabled'}>● Go live</button>`;
+        : `<button class="btn btn-primary btn-lg" type="submit" ${studio.hasMedia() ? '' : 'disabled'}>● Go live</button><span class="go-where" id="go-where"></span>`;
       const end = $('#end-btn');
       if (end) {
         end.addEventListener('click', async () => {
@@ -2624,12 +2644,56 @@
       const tip = $('#share-tip');
       if (tip) tip.hidden = studio.source !== 'screen';
     }
+    function audienceTotal() {
+      const plats = (studio.live && studio.restream && studio.audience && studio.audience.platforms) || {};
+      const entries = Object.entries(plats).filter(([p]) => studio.restream.platforms.includes(p));
+      const counted = entries.filter(([, x]) => typeof x.viewers === 'number');
+      return { entries, total: studio.viewers + counted.reduce((a, [, x]) => a + x.viewers, 0), platforms: entries.length };
+    }
+    function renderGoWhere() {
+      const el = $('#go-where');
+      if (!el) return;
+      const names = ['StreamHive', ...(studio.simChoice ? [...studio.simChoice].filter((p) => PLATFORM_INFO[p]).map((p) => PLATFORM_INFO[p].name) : [])];
+      el.innerHTML = `Goes live on: <strong>${names.map(esc).join(' · ')}</strong>`;
+    }
+    const AUD_NOTE = {
+      waiting: 'starting…', 'not-configured': 'counts not set up', 'missing-channel': 'add your username',
+      unavailable: 'not shared by TikTok', failed: 'failed', hidden: 'count hidden', error: 'unavailable',
+    };
+    function renderAudience() {
+      const box = $('#audience');
+      if (!box) return;
+      box.hidden = !studio.live;
+      if (!studio.live) return;
+      const { entries, total } = audienceTotal();
+      const rows = [['streamhive', { state: 'ok', viewers: studio.viewers }], ...entries];
+      const fmt = (n) => Number(n).toLocaleString('en-GB');
+      const sum = Math.max(1, total);
+      box.innerHTML = `
+        <div class="aud-total">
+          <span class="muted small">Total viewers right now</span>
+          <strong id="aud-total">${fmt(total)}</strong>
+          <span class="muted small">${entries.length ? `on ${entries.length + 1} platforms${entries.some(([, x]) => typeof x.viewers !== 'number') ? ' (some can\'t be counted)' : ''}` : 'on StreamHive'}</span>
+        </div>
+        <div class="aud-side">
+          <div class="aud-bar">${rows.filter(([, x]) => typeof x.viewers === 'number' && x.viewers > 0).map(([p, x]) => `<span class="aud-seg aud-${p}" style="flex:${x.viewers / sum}" title="${esc(p === 'streamhive' ? 'StreamHive' : PLATFORM_INFO[p].name)}: ${fmt(x.viewers)}"></span>`).join('') || '<span class="aud-seg aud-empty" style="flex:1"></span>'}</div>
+          <div class="aud-rows">${rows.map(([p, x]) => `
+            <div class="aud-row aud-${p}" ${x.message ? `title="${esc(x.message)}"` : ''}>
+              <span class="sim-logo">${p === 'streamhive' ? '⬢' : PLATFORM_INFO[p].letter}</span>
+              <span class="grow">${p === 'streamhive' ? 'StreamHive' : esc(PLATFORM_INFO[p].name)}${typeof x.viewers !== 'number' || x.state === 'waiting' ? ` <small class="muted">${esc(AUD_NOTE[x.state] || '')}</small>` : ''}</span>
+              <strong>${typeof x.viewers === 'number' ? fmt(x.viewers) : '—'}</strong>
+            </div>`).join('')}</div>
+        </div>`;
+    }
     function renderStats() {
       renderSource();
       $('#st-live').hidden = !studio.live;
       $('#st-offline').hidden = studio.live;
       $('#st-uptime').textContent = studio.live ? duration(Date.now() - studio.startedAt) : '';
-      $('#st-viewers').textContent = studio.live ? `👁 ${plural(studio.viewers, 'viewer')}` : '';
+      const audTotal = audienceTotal();
+      $('#st-viewers').textContent = studio.live ? (audTotal.platforms ? `👁 ${audTotal.total} total viewer${audTotal.total === 1 ? '' : 's'}` : `👁 ${plural(studio.viewers, 'viewer')}`) : '';
+      renderGoWhere();
+      renderAudience();
       $('#st-earned').textContent = studio.live ? `Earned this stream: ${money(studio.earned)}` : '';
     }
 
@@ -2665,11 +2729,13 @@
         } else {
           await studio.goLive(title, category);
           toast("You're live! Share your channel link with your audience.", 'success');
-          const chosen = $$('#simulcast input[name=sim]:checked').map((x) => x.value);
+          const connectedNow = (studio.simDests || []).filter((d) => d.connected).map((d) => d.platform);
+          const chosen = studio.simChoice ? [...studio.simChoice].filter((p) => connectedNow.includes(p)) : [];
           if (chosen.length) {
             try {
               await studio.startRestream(chosen);
               toast(`Also going live on ${chosen.map((p) => PLATFORM_INFO[p].name).join(', ')}.`, 'success');
+              loadAudience();
             } catch (e) {
               toast(`Simulcast could not start: ${e.message}`, 'error');
             }
@@ -2683,13 +2749,21 @@
       }
     });
 
-    // Simulcast panel: choose where else to go live
+    // Simulcast panel: choose where else to go live (before the stream starts)
     let dests = null;
     let simInfo = { available: false, reason: '' };
+    function initChoice() {
+      if (studio.simChoice || !dests) return;
+      const connected = dests.filter((d) => d.connected).map((d) => d.platform);
+      let saved = null;
+      try { saved = JSON.parse(storage.get('sh_sim_choice') || 'null'); } catch { saved = null; }
+      studio.simChoice = new Set(Array.isArray(saved) ? saved.filter((p) => connected.includes(p)) : dests.filter((d) => d.connected && d.enabled).map((d) => d.platform));
+    }
     function renderSimulcast() {
       const box = $('#simulcast');
       if (!box) return;
       if (!dests) return;
+      initChoice();
       const connected = dests.filter((d) => d.connected);
       const rs = studio.restream;
       const st = (p) => (rs && rs.status && rs.status[p]) || null;
@@ -2711,27 +2785,36 @@
         <div class="sim-chips">
           ${dests.map((d) => (d.connected ? `
             <label class="sim-chip sim-${d.platform}">
-              <input type="checkbox" name="sim" value="${d.platform}" ${(rs ? rs.platforms.includes(d.platform) : d.enabled) ? 'checked' : ''} ${studio.live || !simInfo.available ? 'disabled' : ''}>
+              <input type="checkbox" name="sim" value="${d.platform}" ${(rs ? rs.platforms.includes(d.platform) : studio.simChoice.has(d.platform)) ? 'checked' : ''} ${studio.live || !simInfo.available ? 'disabled' : ''}>
               <span class="sim-logo">${PLATFORM_INFO[d.platform].letter}</span>${esc(d.name)} ${label(d.platform)}
             </label>` : `<a class="sim-chip off" href="#/settings"><span class="sim-logo">${PLATFORM_INFO[d.platform].letter}</span>+ Connect ${esc(d.name)}</a>`)).join('')}
         </div>
         ${rs ? Object.entries(rs.status || {}).filter(([, x]) => x.state === 'failed' && x.message).map(([p, x]) => `<p class="sim-note">✕ ${esc(PLATFORM_INFO[p].name)}: ${esc(x.message)}</p>`).join('') : ''}
         ${studio.live && rs ? '<button class="btn btn-small" type="button" id="sim-stop">Stop simulcast</button>' : ''}
         ${studio.live && !rs && connected.length && simInfo.available ? '<button class="btn btn-small" type="button" id="sim-start">Start simulcast now</button>' : ''}`;
+      $$('input[name=sim]', box).forEach((cb) => cb.addEventListener('change', () => {
+        if (cb.checked) studio.simChoice.add(cb.value);
+        else studio.simChoice.delete(cb.value);
+        storage.set('sh_sim_choice', JSON.stringify([...studio.simChoice]));
+        renderGoWhere();
+      }));
+      renderGoWhere();
       const stopBtn = $('#sim-stop');
-      if (stopBtn) stopBtn.addEventListener('click', () => studio.stopRestream().then(renderSimulcast));
+      if (stopBtn) stopBtn.addEventListener('click', () => studio.stopRestream().then(() => { renderSimulcast(); renderAudience(); }));
       const startBtn = $('#sim-start');
       if (startBtn) {
         startBtn.addEventListener('click', () => run(async () => {
-          const chosen = connected.filter((d) => d.enabled).map((d) => d.platform);
+          const chosen = connected.map((d) => d.platform).filter((p) => studio.simChoice.has(p));
           await studio.startRestream(chosen.length ? chosen : connected.map((d) => d.platform));
           renderSimulcast();
+          loadAudience();
         }));
       }
     }
     api('/me/destinations').then((r) => {
       if (!ctx.alive()) return;
       dests = r.platforms;
+      studio.simDests = dests;
       simInfo = r.simulcast;
       renderSimulcast();
     }).catch(() => {
@@ -2748,6 +2831,18 @@
     }, 3000);
     ctx.cleanup(() => clearInterval(simPoll));
     ctx.cleanup(on('studio', renderSimulcast));
+
+    // Audience across platforms: StreamHive (live, via events) + Twitch / YouTube (from their APIs, every 15 s)
+    async function loadAudience() {
+      if (!studio.live) return;
+      try {
+        studio.audience = await api('/me/audience');
+        if (ctx.alive()) renderStats();
+      } catch { /* keep the last numbers */ }
+    }
+    const audPoll = setInterval(loadAudience, 15000);
+    ctx.cleanup(() => clearInterval(audPoll));
+    if (studio.live) loadAudience();
 
     const chat = mountChat($('#chat'), me.username);
     $('#studio-share').addEventListener('click', () => shareChannel(me));
@@ -2912,15 +3007,15 @@
 
   const PLATFORM_INFO = {
     twitch: {
-      name: 'Twitch', letter: 'T',
+      name: 'Twitch', letter: 'T', channelLabel: 'Twitch username', channelPlaceholder: 'yourname',
       help: '<ol><li>Open <strong>Twitch → Creator Dashboard → Settings → Stream</strong>.</li><li>Under <strong>Primary Stream key</strong>, press <strong>Copy</strong>.</li><li>Paste it here. Keep the server as it is.</li></ol>',
     },
     youtube: {
-      name: 'YouTube', letter: 'Y',
+      name: 'YouTube', letter: 'Y', channelLabel: 'YouTube channel', channelPlaceholder: '@yourhandle',
       help: '<ol><li>Open <strong>YouTube Studio → Create → Go live → Stream</strong>.</li><li>Copy the <strong>Stream key</strong> (keep the server <code>rtmp://a.rtmp.youtube.com/live2</code>).</li><li>The first time, YouTube can take up to 24 hours to enable live streaming for your channel.</li></ol>',
     },
     tiktok: {
-      name: 'TikTok', letter: 'T',
+      name: 'TikTok', letter: 'T', channelLabel: 'TikTok username (optional)', channelPlaceholder: '@yourname',
       help: '<ol><li>TikTok only gives a stream key to accounts with <strong>LIVE access</strong> (check <strong>LIVE Center</strong> in the TikTok app or on tiktok.com).</li><li>Copy both the <strong>Server URL</strong> and the <strong>Stream key</strong> and paste them here.</li><li>TikTok often creates a <strong>new key for every stream</strong>: paste the new key here before going live.</li></ol>',
     },
   };
@@ -2946,6 +3041,8 @@
             <span class="dest-state ${d.connected ? 'on' : ''}">${d.connected ? '✓ Connected' : 'Off'}</span>
           </div>
           <label>Server URL<input name="server" value="${esc(d.server || '')}" placeholder="${d.platform === 'tiktok' ? 'rtmp://… (from TikTok LIVE Center)' : esc(d.defaultServer)}" autocomplete="off" spellcheck="false"></label>
+          <label>${esc(PLATFORM_INFO[d.platform].channelLabel)}<input name="channel" value="${esc(d.channel || '')}" placeholder="${esc(PLATFORM_INFO[d.platform].channelPlaceholder)}" autocomplete="off" spellcheck="false"></label>
+          <p class="muted small dest-count-note">${d.viewerCounts === 'unavailable' ? "👁 TikTok doesn't share live viewer counts, so they can't be shown in the studio." : d.viewerCounts === 'ready' ? '👁 Used to show your live viewer count from this platform in the studio.' : '👁 Viewer counts from this platform need to be set up on the server first (see README).'}</p>
           <label>Stream key<input name="key" type="password" autocomplete="off" spellcheck="false" placeholder="${d.connected ? 'Saved — paste a new key to replace it' : 'Paste your stream key'}"></label>
           <label class="check"><input type="checkbox" name="enabled" ${d.connected ? (d.enabled ? 'checked' : '') : 'checked'}><span>Go live here by default</span></label>
           <details class="dest-help"><summary>Where do I find my ${esc(d.name)} stream key?</summary>${PLATFORM_INFO[d.platform].help}</details>
@@ -2963,7 +3060,7 @@
         showFormError(f, '');
         setBusy(f, true);
         try {
-          await api(`/me/destinations/${platform}`, { method: 'PUT', body: { server: f.server.value, key: f.key.value, enabled: f.enabled.checked } });
+          await api(`/me/destinations/${platform}`, { method: 'PUT', body: { server: f.server.value, key: f.key.value, channel: f.channel.value, enabled: f.enabled.checked } });
           toast(`${PLATFORM_INFO[platform].name} is connected.`, 'success');
           loadPlatforms();
         } catch (err) {

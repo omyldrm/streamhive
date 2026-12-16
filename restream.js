@@ -20,11 +20,23 @@ const ingestUrl = (dest) => `${dest.server.replace(/\/+$/, '')}/${dest.key}`;
 // Characters with a special meaning in a tee slave specification are escaped with a backslash.
 const teeEscape = (s) => s.replace(/[\\|[\]]/g, (c) => `\\${c}`);
 
+// Turn ffmpeg's error text into something a streamer can act on (the original stays in brackets).
+function friendlyError(raw) {
+  const text = String(raw || '').trim();
+  let hint = 'Could not stream to this platform.';
+  if (/-138\b|-111\b|refused|-10061\b|timed out|-110\b|-10060\b|name resolution|-11001\b/i.test(text)) {
+    hint = "Could not reach the platform's server. Check the server URL and your internet connection.";
+  } else if (/Input\/output error|-5\b|Broken pipe|-32\b|end of file|-10054\b|connection reset/i.test(text)) {
+    hint = 'The platform closed the connection. This usually means the stream key is wrong or has expired.';
+  }
+  return text ? `${hint} (${text})` : hint;
+}
+
 function ffmpegArgs(outputs, { hd = false } = {}) {
   const [w, h, rate, buf] = hd ? [1920, 1080, '6000k', '12000k'] : [1280, 720, '3000k', '6000k'];
   return [
     '-hide_banner', '-loglevel', 'info',
-    '-fflags', '+genpts', '-thread_queue_size', '1024', '-i', 'pipe:0',
+    '-fflags', '+genpts', '-i', 'pipe:0',
     '-map', '0:v:0', '-map', '0:a:0?',
     // Video: constant 30 fps, keyframe every 2 s (what Twitch and YouTube ask for)
     '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency', '-profile:v', 'main', '-pix_fmt', 'yuv420p',
@@ -112,7 +124,7 @@ function createRestreamer({ ffmpegPath = 'ffmpeg', fakeScript = null, testOutput
         const failed = /Slave muxer #(\d+) failed:?\s*(.*?)(?:, continuing with.*)?$/.exec(line);
         if (failed) {
           const p = platforms[Number(failed[1])];
-          if (p) s.state[p] = { state: 'failed', message: failed[2] || 'Could not connect' };
+          if (p) s.state[p] = { state: 'failed', message: friendlyError(failed[2]) };
         }
       }
     });

@@ -3,6 +3,7 @@
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
+const http = require('node:http');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -80,13 +81,54 @@ function openEvents(token) {
   };
 }
 
+// Stand-in for the Twitch Helix and YouTube Data APIs (viewer counts)
+const apiHits = { token: 0, streams: 0, channels: 0, search: 0, videos: 0 };
+let platformApi;
+let platformApiPort;
+function startPlatformApi() {
+  platformApi = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://x');
+    const json = (status, body) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
+    if (url.pathname === '/oauth2/token' && req.method === 'POST') {
+      apiHits.token += 1;
+      if (url.searchParams.get('client_id') !== 'test-client' || url.searchParams.get('client_secret') !== 'test-secret') return json(400, { message: 'invalid client' });
+      return json(200, { access_token: 'tw-token', expires_in: 3600 });
+    }
+    if (url.pathname === '/helix/streams') {
+      apiHits.streams += 1;
+      if (req.headers['client-id'] !== 'test-client' || req.headers.authorization !== 'Bearer tw-token') return json(401, { message: 'unauthorized' });
+      return json(200, { data: url.searchParams.get('user_login').toLowerCase() === 'alice_tw' ? [{ viewer_count: 42 }] : [] });
+    }
+    if (url.searchParams.get('key') !== 'test-yt-key') return json(403, { error: { message: 'bad key' } });
+    if (url.pathname === '/youtube/v3/channels') {
+      apiHits.channels += 1;
+      return json(200, { items: url.searchParams.get('forHandle') === '@alicehive' ? [{ id: 'UCaaaaaaaaaaaaaaaaaaaaaa' }] : [] });
+    }
+    if (url.pathname === '/youtube/v3/search') {
+      apiHits.search += 1;
+      return json(200, { items: url.searchParams.get('channelId') === 'UCaaaaaaaaaaaaaaaaaaaaaa' ? [{ id: { videoId: 'vid123' } }] : [] });
+    }
+    if (url.pathname === '/youtube/v3/videos') {
+      apiHits.videos += 1;
+      return json(200, { items: url.searchParams.get('id') === 'vid123' ? [{ liveStreamingDetails: { concurrentViewers: '17' } }] : [] });
+    }
+    return json(404, { message: 'not found' });
+  });
+  return new Promise((r) => platformApi.listen(0, '127.0.0.1', () => { platformApiPort = platformApi.address().port; r(); }));
+}
+
 before(async () => {
+  await startPlatformApi();
   server = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
     // SUPABASE_URL is blanked so tests never touch a real Supabase project configured in .env
     env: {
       ...process.env, PORT: String(PORT), HOST: '127.0.0.1', DATA_DIR, SUPABASE_URL: '',
       // Simulcast runs against a stand-in for ffmpeg that writes files instead of pushing RTMP.
       RESTREAM_FFMPEG_SCRIPT: path.join(__dirname, 'fake-ffmpeg.js'), RESTREAM_TEST_OUTPUT_DIR: RESTREAM_DIR,
+      // Viewer counts come from a local stand-in for the Twitch and YouTube APIs.
+      TWITCH_CLIENT_ID: 'test-client', TWITCH_CLIENT_SECRET: 'test-secret', YOUTUBE_API_KEY: 'test-yt-key',
+      TWITCH_AUTH_BASE: `http://127.0.0.1:${platformApiPort}/oauth2`, TWITCH_API_BASE: `http://127.0.0.1:${platformApiPort}/helix`,
+      YOUTUBE_API_BASE: `http://127.0.0.1:${platformApiPort}/youtube/v3`,
     },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
@@ -98,6 +140,7 @@ before(async () => {
 
 after(() => {
   server.kill();
+  platformApi.close();
   fs.rmSync(DATA_DIR, { recursive: true, force: true });
 });
 
@@ -207,6 +250,30 @@ test('full streamer / viewer flow', async () => {
   assert.equal(fs.readFileSync(path.join(RESTREAM_DIR, 'youtube.flv'), 'utf8'), 'chunk-1-chunk-2');
   const usedArgs = JSON.parse(fs.readFileSync(path.join(RESTREAM_DIR, 'ffmpeg-args.json'), 'utf8'));
   assert.ok(usedArgs.includes('libx264') && usedArgs.includes('aac') && usedArgs.includes('+global_header') && usedArgs.includes('tee'));
+
+  // --- Total audience across platforms ---
+  assert.equal((await call('PUT', '/api/me/destinations/twitch', { token: alice.token, body: { channel: 'bad name!' } })).status, 400);
+  const withChannel = await call('PUT', '/api/me/destinations/twitch', { token: alice.token, body: { channel: 'https://www.twitch.tv/Alice_TW' } });
+  assert.equal(withChannel.data.platforms.find((p) => p.platform === 'twitch').channel, 'Alice_TW'); // link turned into a username
+  assert.equal(withChannel.data.platforms.find((p) => p.platform === 'twitch').keyHint, '••••Hkey'); // key kept
+  assert.equal(withChannel.data.platforms.find((p) => p.platform === 'twitch').viewerCounts, 'ready');
+  assert.equal(withChannel.data.platforms.find((p) => p.platform === 'tiktok').viewerCounts, 'unavailable');
+  await call('PUT', '/api/me/destinations/youtube', { token: alice.token, body: { channel: '@alicehive' } });
+  const aud = await call('GET', '/api/me/audience', { token: alice.token });
+  assert.equal(aud.status, 200);
+  assert.equal(aud.data.live, true);
+  assert.equal(aud.data.streamhive, 1); // bob is watching on StreamHive
+  assert.deepEqual(aud.data.platforms.twitch, { state: 'ok', viewers: 42 });
+  assert.deepEqual(aud.data.platforms.youtube, { state: 'ok', viewers: 17 });
+  assert.equal(aud.data.platforms.tiktok.state, 'failed'); // TikTok failed in this test: not counted
+  assert.equal(aud.data.total, 1 + 42 + 17);
+  assert.equal(aud.data.partial, true);
+  const aud2 = await call('GET', '/api/me/audience', { token: alice.token });
+  assert.equal(aud2.data.total, 60);
+  assert.deepEqual(apiHits, { token: 1, streams: 1, channels: 1, search: 1, videos: 1 }); // cached: the platform APIs are not hammered
+  const notLive = await call('GET', '/api/me/audience', { token: bob.token });
+  assert.equal(notLive.data.live, false);
+  assert.equal(notLive.data.total, 0);
 
   // the real (non-test) command pushes to each platform's RTMP ingest with the key, escaped for ffmpeg's tee muxer
   assert.equal(ingestUrl({ server: 'rtmp://live.twitch.tv/app/', key: 'live_1' }), 'rtmp://live.twitch.tv/app/live_1');

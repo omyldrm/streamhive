@@ -58,6 +58,8 @@ const restream = createRestreamer({
   testOutputDir: process.env.RESTREAM_TEST_OUTPUT_DIR || null, // tests only: write files instead of pushing RTMP
 });
 const MAX_CHUNK = 16 * 1024 * 1024;
+// Live viewer counts on the other platforms (Twitch / YouTube APIs; TikTok has none)
+const platformStats = require('./platform-stats').createPlatformStats();
 
 const PLATFORM_FEE = 0.08; // 8 % commission (business model target: 8–10 %, below external donation services), includes payment processing
 // Hive Pro: optional streamer subscription ("Streamer Premium" in the business model canvas).
@@ -594,6 +596,8 @@ function destinationsView(u) {
       enabled: !!(x && x.enabled),
       server: x ? x.server : p.defaultServer,
       keyHint: x && x.key ? `••••${x.key.slice(-4)}` : '',
+      channel: (x && x.channel) || '',
+      viewerCounts: id === 'tiktok' ? 'unavailable' : platformStats.configured[id] ? 'ready' : 'not-configured',
     };
   });
 }
@@ -617,7 +621,19 @@ route('PUT', '/me/destinations/:platform', ({ req, params, body }) => {
   const key = typeof body.key === 'string' && body.key.trim() ? body.key.trim() : current.key;
   if (!key) fail(400, 'Paste your stream key.');
   if (!/^\S{4,400}$/.test(key)) fail(400, 'That stream key looks wrong: it cannot contain spaces.');
-  me.destinations = { ...(me.destinations || {}), [id]: { server, key, enabled: body.enabled === undefined ? current.enabled !== false : !!body.enabled } };
+  // Channel / username on the platform: used for live viewer counts (and links). Optional.
+  let channel = typeof body.channel === 'string' ? body.channel.trim() : current.channel || '';
+  if (channel) {
+    if (id === 'twitch') {
+      channel = channel.replace(/^https?:\/\/(www\.)?twitch\.tv\//i, '').replace(/\/.*$/, '');
+      if (!/^[A-Za-z0-9_]{3,25}$/.test(channel)) fail(400, 'Enter your Twitch username (letters, numbers and _).');
+    } else if (id === 'youtube') {
+      if (channel.length > 200 || !/(@[\w.-]+|UC[\w-]{22}|^[\w.-]+$)/.test(channel)) fail(400, 'Enter your YouTube @handle or channel link.');
+    } else if (!/^@?[\w.]{2,40}$/.test(channel)) {
+      fail(400, 'Enter your TikTok username.');
+    }
+  }
+  me.destinations = { ...(me.destinations || {}), [id]: { server, key, channel, enabled: body.enabled === undefined ? current.enabled !== false : !!body.enabled } };
   save();
   return { platforms: destinationsView(me) };
 });
@@ -641,6 +657,30 @@ route('POST', '/restream/start', ({ req, body }) => {
   const dests = wanted.map((p) => ({ platform: p, ...((me.destinations || {})[p] || {}) })).filter((d) => d.key && d.server);
   if (!dests.length) fail(400, 'Connect at least one platform in Settings first.');
   return restream.start(me.id, dests, { hd: isPro(me) });
+});
+
+// Total audience: StreamHive viewers + the viewers on every platform being simulcast to right now.
+route('GET', '/me/audience', async ({ req }) => {
+  const me = requireUser(req);
+  const isLive = live.has(me.id);
+  const streamhive = isLive ? viewerCount(me.id) : 0;
+  const rs = isLive ? restream.status(me.id) : null;
+  const platforms = {};
+  if (rs) {
+    await Promise.all(Object.entries(rs.platforms).map(async ([p, x]) => {
+      if (x.state === 'failed') platforms[p] = { state: 'failed', viewers: null, message: 'Not streaming to this platform (it failed).' };
+      else platforms[p] = await platformStats.get(p, ((me.destinations || {})[p] || {}).channel);
+    }));
+  }
+  const counted = Object.values(platforms).filter((x) => typeof x.viewers === 'number');
+  return {
+    live: isLive,
+    streamhive,
+    platforms,
+    total: streamhive + counted.reduce((a, x) => a + x.viewers, 0),
+    partial: Object.values(platforms).some((x) => typeof x.viewers !== 'number'),
+    updatedAt: now(),
+  };
 });
 
 route('GET', '/restream/status', ({ req }) => {
