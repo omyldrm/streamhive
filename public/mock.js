@@ -93,6 +93,39 @@ window.StreamHiveMock = (() => {
   const clone = (v) => JSON.parse(JSON.stringify(v));
   const fail = (msg) => { throw new Error(msg); };
 
+  // Demo AutoMod: the real server asks Claude; the demo uses a tiny word list so you can try it offline.
+  const DEMO_BLOCK = [
+    [/\b(kys|kill yourself)\b/i, 'Encouraging self-harm', 'high'],
+    [/\b(i('| wi)ll (find|hurt|kill) you|i know where you live)\b/i, 'Threats or violence', 'high'],
+    [/\b(go back to your country|your kind|subhuman)\b/i, 'Racial or hateful abuse', 'high'],
+    [/\b(idiot|moron|loser|worthless|pathetic|ugly|stupid)\b/i, 'Harassment or bullying', 'medium'],
+    [/\b(free (robux|v-?bucks|money)|click my link|crypto giveaway)\b/i, 'Spam or scams', 'medium'],
+  ];
+  function demoAutomod(text) {
+    const settings = st.automod || { enabled: true, level: 'balanced' };
+    if (!text || !settings.enabled) return null;
+    const hit = DEMO_BLOCK.find(([re]) => re.test(text));
+    if (!hit) return null;
+    if (settings.level === 'relaxed' && hit[2] !== 'high') return null;
+    return { label: hit[1], severity: hit[2] };
+  }
+  function demoModLog() {
+    if (!st.modLog) {
+      const who = (i) => people[i % people.length].user;
+      const sample = [
+        [who(3), 'live chat', 'held', "you're so worthless lol nobody even watches this", 'Harassment or bullying', 'medium', 'Insults the streamer directly to put them down.', 0, 40],
+        [who(5), 'live chat', 'held', 'go back to your country, your kind ruins every stream', 'Racial or hateful abuse', 'high', 'Attacks the streamer based on origin and ethnicity.', 10, 25],
+        [who(7), 'donation message', 'hidden', 'i know where you live, watch out', 'Threats or violence', 'high', 'Implied threat with knowledge of the home address.', 10, 12],
+        [who(2), 'live chat', 'held', 'FREE ROBUX click my link in bio!!!', 'Spam or scams', 'medium', 'Scam link promising free currency.', 0, 4],
+      ];
+      st.modLog = sample.map(([p, where, action, text, label, severity, reason, timeoutMinutes, minsAgo]) => ({
+        id: id(), at: Date.now() - minsAgo * 60000, where, action, status: 'open', text, severity, categories: [], label, reason, timeoutMinutes,
+        author: { username: p.username, displayName: p.displayName, color: p.color },
+      }));
+    }
+    return st.modLog;
+  }
+
   function proActive() {
     const p = st.premium;
     if (!p) return false;
@@ -390,6 +423,8 @@ window.StreamHiveMock = (() => {
       if (!text) fail('Message is required.');
       if (text.length > 300) fail('Message must be at most 300 characters.');
       const streamer = String(b.streamer || '').toLowerCase();
+      const verdict = streamer !== me.username ? demoAutomod(text) : null;
+      if (verdict) fail(`AutoMod held your message (${verdict.label}). Please keep the chat kind and respectful.`);
       hooks.emit('chat', { streamer, message: { id: id(), kind: 'chat', user: chatAuthor(me, streamer), text, at: Date.now() } });
       const x = byName(streamer);
       if (x && x.live && Math.random() < 0.5) {
@@ -406,15 +441,17 @@ window.StreamHiveMock = (() => {
       if (!x) fail("You can't donate to this channel.");
       const amount = Number(b.amount);
       if (!Number.isInteger(amount) || amount < 100 || amount > 50000) fail('Donations must be between €1.00 and €500.00.');
-      const message = String(b.message || '').trim().slice(0, 200);
+      const rawMessage = String(b.message || '').trim().slice(0, 200);
+      const hidden = !!demoAutomod(rawMessage);
+      const message = hidden ? '' : rawMessage;
       const fee = feeOf(amount, rateFor(x.user));
       const payment = { id: id(), type: 'donation', amount, fee, net: amount - fee, tier: null, message, renewal: false, offline: !x.live, createdAt: Date.now(), to: x.user.username };
       st.payments.push(payment);
       persist();
-      const alert = { id: payment.id, kind: 'donation', offline: !x.live, user: chatAuthor(me, x.user.username), amount, text: message, at: payment.createdAt };
+      const alert = { id: payment.id, kind: 'donation', offline: !x.live, user: chatAuthor(me, x.user.username), amount, text: message, hidden, at: payment.createdAt };
       hooks.emit('chat', { streamer: x.user.username, message: alert });
       hooks.emit('alert', { streamer: x.user.username, alert });
-      return { payment };
+      return { payment: { ...payment, messageHidden: hidden } };
     }
     if (p === '/subscriptions' && method === 'POST') {
       const me = requireMe();
@@ -454,6 +491,8 @@ window.StreamHiveMock = (() => {
       const text = String(b.text || '').trim();
       if (!text) fail('Post is required.');
       const name = String(b.streamer || '').toLowerCase();
+      const pv = name !== me.username ? demoAutomod(text) : null;
+      if (pv) fail(`AutoMod held your post (${pv.label}). Please keep the chat kind and respectful.`);
       const post = { id: id(), text: text.slice(0, 500), createdAt: Date.now() };
       (st.posts[name] = st.posts[name] || []).push(post);
       persist();
@@ -462,6 +501,48 @@ window.StreamHiveMock = (() => {
     if ((m = /^\/posts\/([^/]+)$/.exec(p)) && method === 'DELETE') {
       const pid = decodeURIComponent(m[1]);
       for (const k of Object.keys(st.posts)) st.posts[k] = st.posts[k].filter((x) => x.id !== pid);
+      persist();
+      return { ok: true };
+    }
+    // AutoMod (demo: a simple word filter stands in for the AI)
+    if (p === '/me/automod' && method === 'GET') {
+      requireMe();
+      const log = demoModLog();
+      return {
+        settings: st.automod || { enabled: true, level: 'balanced' },
+        status: { available: true, reason: '', model: 'demo' },
+        log: log.slice().reverse(),
+        bans: (st.chatBans || []).map((u) => byName(u)).filter(Boolean).map((x) => x.user),
+        timeouts: Object.entries(st.chatTimeouts || {}).filter(([, t]) => t > Date.now()).map(([u, until]) => ({ user: (byName(u) || {}).user, until })).filter((t) => t.user),
+      };
+    }
+    if (p === '/me/automod' && method === 'PUT') {
+      requireMe();
+      const cur = st.automod || { enabled: true, level: 'balanced' };
+      st.automod = { enabled: b.enabled === undefined ? cur.enabled : !!b.enabled, level: ['relaxed', 'balanced', 'strict'].includes(b.level) ? b.level : cur.level };
+      persist();
+      return { settings: st.automod };
+    }
+    if ((m = /^\/me\/automod\/([^/]+)\/(approve|dismiss)$/.exec(p))) {
+      requireMe();
+      const e = demoModLog().find((x) => x.id === m[1]);
+      if (!e) fail('That message is no longer in the AutoMod log.');
+      if (e.status !== 'open') fail('This message was already reviewed.');
+      e.status = m[2] === 'approve' ? 'approved' : 'dismissed';
+      persist();
+      return { entry: e };
+    }
+    if (p === '/me/chat-moderation') {
+      requireMe();
+      const u = String(b.username || '').toLowerCase();
+      if (!byName(u)) fail('User not found.');
+      st.chatBans = st.chatBans || [];
+      st.chatTimeouts = st.chatTimeouts || {};
+      if (b.action === 'timeout') st.chatTimeouts[u] = Date.now() + (Number(b.minutes) || 10) * 60000;
+      else if (b.action === 'untimeout') delete st.chatTimeouts[u];
+      else if (b.action === 'ban') st.chatBans = [...new Set([...st.chatBans, u])];
+      else if (b.action === 'unban') st.chatBans = st.chatBans.filter((x) => x !== u);
+      else fail('Unknown action.');
       persist();
       return { ok: true };
     }

@@ -60,6 +60,10 @@ const restream = createRestreamer({
 const MAX_CHUNK = 16 * 1024 * 1024;
 // Live viewer counts on the other platforms (Twitch / YouTube APIs; TikTok has none)
 const platformStats = require('./platform-stats').createPlatformStats();
+// AutoMod: AI moderation of chat, donation messages and community posts (Claude via @anthropic-ai/sdk)
+const { createAutoMod, isBlocked, mainLabel, LEVELS: AUTOMOD_LEVELS } = require('./automod');
+const automod = createAutoMod();
+const AUTOMOD_WAIT_MS = Number(process.env.AUTOMOD_WAIT_MS) || 4000; // longest a message waits for its check
 
 const PLATFORM_FEE = 0.08; // 8 % commission (business model target: 8–10 %, below external donation services), includes payment processing
 // Hive Pro: optional streamer subscription ("Streamer Premium" in the business model canvas).
@@ -914,6 +918,155 @@ route('POST', '/streams/stop', ({ req }) => {
   return { ok: true };
 });
 
+// --- AutoMod -------------------------------------------------------------
+const modLogs = new Map(); // streamerId -> moderation entries (newest last), kept in memory
+const chatTimeouts = new Map(); // `${streamerId}:${userId}` -> timestamp until which the user can't chat
+const strikes = new Map(); // `${streamerId}:${userId}` -> timestamps of blocked messages (last 24 h)
+
+function automodSettings(ch) {
+  const a = ch.automod || {};
+  return { enabled: a.enabled !== false, level: AUTOMOD_LEVELS[a.level] ? a.level : 'balanced' };
+}
+function timeoutLeft(streamerId, userId) {
+  const until = chatTimeouts.get(`${streamerId}:${userId}`) || 0;
+  return until > now() ? until - now() : 0;
+}
+function checkCanChat(ch, me) {
+  if (Array.isArray(ch.chatBans) && ch.chatBans.includes(me.id)) fail(403, `You are banned from ${ch.displayName}'s chat.`);
+  const left = Math.ceil(timeoutLeft(ch.id, me.id) / 60000);
+  if (left) fail(403, `You're timed out in this chat for ${left} more minute${left === 1 ? '' : 's'}.`);
+}
+function recentChat(streamerId) {
+  return (chats.get(streamerId) || []).filter((m) => m.kind === 'chat' && m.text).slice(-6).map((m) => ({ author: m.user.displayName, text: m.text }));
+}
+function modEntryView(e) {
+  return {
+    id: e.id, at: e.at, where: e.where, action: e.action, status: e.status, text: e.text,
+    severity: e.verdict.severity, categories: e.verdict.categories, label: mainLabel(e.verdict), reason: e.verdict.reason,
+    timeoutMinutes: e.timeoutMinutes, author: publicUser(db.users[e.authorId]) || { displayName: 'Deleted user', username: '', color: '#777' },
+  };
+}
+// Log a blocked/removed message, give the author a strike (timeouts for repeat or severe abuse) and tell the streamer live.
+function recordBlocked(ch, author, textValue, where, verdict, action, extra = {}) {
+  const key = `${ch.id}:${author.id}`;
+  const list = (strikes.get(key) || []).filter((t) => now() - t < 24 * 60 * 60 * 1000);
+  list.push(now());
+  strikes.set(key, list);
+  const minutes = verdict.severity === 'high' ? 10 : list.length >= 3 ? 30 : list.length === 2 ? 5 : 0;
+  if (minutes) chatTimeouts.set(key, Math.max(chatTimeouts.get(key) || 0, now() + minutes * 60000));
+  const entry = { id: newId(8), at: now(), where, action, status: 'open', text: textValue, verdict, authorId: author.id, timeoutMinutes: minutes, ...extra };
+  const log = modLogs.get(ch.id) || [];
+  log.push(entry);
+  if (log.length > 200) log.shift();
+  modLogs.set(ch.id, log);
+  for (const c of clients.values()) if (c.userId === ch.id) send(c, 'automod', { entry: modEntryView(entry) });
+  return entry;
+}
+function blockedText(verdict, minutes) {
+  return `AutoMod held your message (${mainLabel(verdict)}). Please keep the chat kind and respectful.${minutes ? ` You're timed out from this chat for ${minutes} minutes.` : ''}`;
+}
+// Check a text with AutoMod. Waits at most AUTOMOD_WAIT_MS: if the check is slower, the text goes through
+// and `pending` resolves later with the verdict (so it can still be removed).
+async function moderate(ch, author, textValue, where) {
+  const settings = automodSettings(ch);
+  if (!textValue || !settings.enabled || !automod.status.available || author.id === ch.id) return { blocked: false };
+  const check = automod.review({ text: textValue, author: author.displayName, channel: ch.displayName, where, recent: recentChat(ch.id) });
+  let timer;
+  const first = await Promise.race([check, new Promise((r) => { timer = setTimeout(() => r(undefined), AUTOMOD_WAIT_MS); })]);
+  clearTimeout(timer);
+  if (first === undefined) return { blocked: false, pending: check, settings };
+  return { blocked: isBlocked(first, settings.level), verdict: first, settings };
+}
+function removeChat(streamerId, id, label) {
+  const list = chats.get(streamerId) || [];
+  const i = list.findIndex((m) => m.id === id);
+  if (i >= 0) list[i] = { ...list[i], kind: 'removed', text: '', removedLabel: label };
+  if (db.users[streamerId]) broadcastRoom(streamerId, 'chat-remove', { streamer: db.users[streamerId].username, id, label });
+}
+
+route('GET', '/me/automod', ({ req }) => {
+  const me = requireUser(req);
+  const prefix = `${me.id}:`;
+  const timeouts = [...chatTimeouts.entries()]
+    .filter(([k, until]) => k.startsWith(prefix) && until > now())
+    .map(([k, until]) => ({ user: publicUser(db.users[k.slice(prefix.length)]), until }))
+    .filter((t) => t.user);
+  return {
+    settings: automodSettings(me),
+    status: { available: automod.status.available, reason: automod.status.reason, model: automod.status.model },
+    log: (modLogs.get(me.id) || []).slice().reverse().map(modEntryView),
+    bans: (me.chatBans || []).map((id) => publicUser(db.users[id])).filter(Boolean),
+    timeouts,
+  };
+});
+
+route('PUT', '/me/automod', ({ req, body }) => {
+  const me = requireUser(req);
+  const cur = automodSettings(me);
+  me.automod = {
+    enabled: body.enabled === undefined ? cur.enabled : !!body.enabled,
+    level: AUTOMOD_LEVELS[body.level] ? body.level : cur.level,
+  };
+  save();
+  return { settings: automodSettings(me) };
+});
+
+// Streamer review: approve (a false positive) or dismiss an entry
+route('POST', '/me/automod/:id/:decision', ({ req, params }) => {
+  const me = requireUser(req);
+  if (!['approve', 'dismiss'].includes(params.decision)) fail(404, 'Not found.');
+  const entry = (modLogs.get(me.id) || []).find((e) => e.id === params.id);
+  if (!entry) fail(404, 'That message is no longer in the AutoMod log.');
+  if (entry.status !== 'open') fail(409, 'This message was already reviewed.');
+  entry.status = params.decision === 'approve' ? 'approved' : 'dismissed';
+  const author = db.users[entry.authorId];
+  if (params.decision === 'approve' && author) {
+    // Undo the strike and any timeout it caused, then publish what was held.
+    const key = `${me.id}:${author.id}`;
+    const list = strikes.get(key) || [];
+    list.pop();
+    strikes.set(key, list);
+    chatTimeouts.delete(key);
+    if (entry.where === 'live chat' && entry.action === 'held') {
+      pushChat(me.id, { id: newId(6), kind: 'chat', user: chatAuthor(author, me.id), text: entry.text, at: now() });
+    } else if (entry.where === 'community post' && entry.action === 'held') {
+      db.posts.push({ id: newId(8), streamer: me.id, author: author.id, text: entry.text, createdAt: now() });
+      save();
+    } else if (entry.where === 'donation message' && entry.paymentId) {
+      const p = db.payments.find((x) => x.id === entry.paymentId);
+      if (p) {
+        p.message = entry.text;
+        save();
+      }
+    }
+  }
+  return { entry: modEntryView(entry) };
+});
+
+// Streamer chat moderation: timeout / ban / lift them
+route('POST', '/me/chat-moderation', ({ req, body }) => {
+  const me = requireUser(req);
+  const target = findUserByName(body.username);
+  if (!target) fail(404, 'User not found.');
+  if (target.id === me.id) fail(400, "You can't moderate yourself.");
+  const key = `${me.id}:${target.id}`;
+  if (body.action === 'timeout') {
+    const minutes = Math.min(Math.max(Number(body.minutes) || 10, 1), 24 * 60);
+    chatTimeouts.set(key, now() + minutes * 60000);
+  } else if (body.action === 'untimeout') {
+    chatTimeouts.delete(key);
+  } else if (body.action === 'ban') {
+    me.chatBans = [...new Set([...(me.chatBans || []), target.id])];
+    save();
+  } else if (body.action === 'unban') {
+    me.chatBans = (me.chatBans || []).filter((id) => id !== target.id);
+    save();
+  } else {
+    fail(400, 'Unknown action.');
+  }
+  return { ok: true };
+});
+
 // --- Chat ---------------------------------------------------------------
 function pushChat(streamerId, message) {
   const list = chats.get(streamerId) || [];
@@ -926,17 +1079,33 @@ function chatAuthor(user, streamerId) {
   return { ...publicUser(user), tier: activeTier(user.id, streamerId), isStreamer: user.id === streamerId };
 }
 
-route('POST', '/chat', ({ req, body }) => {
+route('POST', '/chat', async ({ req, body }) => {
   const me = requireUser(req);
   const ch = channelOrFail(body.streamer);
   limit(`chat:${me.id}`, 5, 5000, 'You are sending messages too quickly.');
   const msg = text(body.text, { name: 'Message', min: 1, max: 300 });
-  pushChat(ch.id, { id: newId(6), kind: 'chat', user: chatAuthor(me, ch.id), text: msg, at: now() });
+  checkCanChat(ch, me);
+  const mod = await moderate(ch, me, msg, 'live chat');
+  if (mod.blocked) {
+    const entry = recordBlocked(ch, me, msg, 'live chat', mod.verdict, 'held');
+    fail(422, blockedText(mod.verdict, entry.timeoutMinutes));
+  }
+  const message = { id: newId(6), kind: 'chat', user: chatAuthor(me, ch.id), text: msg, at: now() };
+  pushChat(ch.id, message);
+  if (mod.pending) {
+    // The check was slow: the message is already visible, so remove it if it turns out to be abusive.
+    mod.pending.then((v) => {
+      if (v && isBlocked(v, mod.settings.level)) {
+        removeChat(ch.id, message.id, mainLabel(v));
+        recordBlocked(ch, me, msg, 'live chat', v, 'removed');
+      }
+    });
+  }
   return { ok: true };
 });
 
 // --- Donations ----------------------------------------------------------
-route('POST', '/donations', ({ req, body }) => {
+route('POST', '/donations', async ({ req, body }) => {
   const me = requireUser(req);
   const ch = channelOrFail(body.streamer);
   if (ch.id === me.id) fail(400, "You can't donate to yourself.");
@@ -947,11 +1116,25 @@ route('POST', '/donations', ({ req, body }) => {
   }
   const message = text(body.message, { name: 'Message', max: 200 });
   const offline = !live.has(ch.id);
-  const payment = charge({ type: 'donation', from: me.id, to: ch.id, amount, message, offline });
-  const event = { id: payment.id, kind: 'donation', offline, user: chatAuthor(me, ch.id), amount, text: message, at: payment.createdAt };
+  // The donation always goes through; an abusive message is hidden (it would otherwise show on stream).
+  const mod = await moderate(ch, me, message, 'donation message');
+  const shown = mod.blocked ? '' : message;
+  const payment = charge({ type: 'donation', from: me.id, to: ch.id, amount, message: shown, offline });
+  if (mod.blocked) recordBlocked(ch, me, message, 'donation message', mod.verdict, 'hidden', { paymentId: payment.id });
+  const event = { id: payment.id, kind: 'donation', offline, user: chatAuthor(me, ch.id), amount, text: shown, hidden: mod.blocked, at: payment.createdAt };
   pushChat(ch.id, event);
   broadcastRoom(ch.id, 'alert', { streamer: ch.username, alert: event });
-  return { payment };
+  if (mod.pending) {
+    mod.pending.then((v) => {
+      if (v && isBlocked(v, mod.settings.level)) {
+        payment.message = '';
+        save();
+        removeChat(ch.id, event.id, mainLabel(v));
+        recordBlocked(ch, me, message, 'donation message', v, 'removed', { paymentId: payment.id });
+      }
+    });
+  }
+  return { payment: { ...payment, messageHidden: mod.blocked } };
 });
 
 // --- Subscriptions ------------------------------------------------------
@@ -993,13 +1176,28 @@ route('DELETE', '/subscriptions/:username', ({ req, params }) => {
 });
 
 // --- Community posts ----------------------------------------------------
-route('POST', '/posts', ({ req, body }) => {
+route('POST', '/posts', async ({ req, body }) => {
   const me = requireUser(req);
   const ch = channelOrFail(body.streamer);
   limit(`post:${me.id}`, 5, 60 * 1000, 'You are posting too quickly.');
-  const post = { id: newId(8), streamer: ch.id, author: me.id, text: text(body.text, { name: 'Post', min: 1, max: 500 }), createdAt: now() };
+  const postText = text(body.text, { name: 'Post', min: 1, max: 500 });
+  const mod = await moderate(ch, me, postText, 'community post');
+  if (mod.blocked) {
+    const entry = recordBlocked(ch, me, postText, 'community post', mod.verdict, 'held');
+    fail(422, blockedText(mod.verdict, entry.timeoutMinutes).replace('your message', 'your post'));
+  }
+  const post = { id: newId(8), streamer: ch.id, author: me.id, text: postText, createdAt: now() };
   db.posts.push(post);
   save();
+  if (mod.pending) {
+    mod.pending.then((v) => {
+      if (v && isBlocked(v, mod.settings.level)) {
+        db.posts = db.posts.filter((p) => p.id !== post.id);
+        save();
+        recordBlocked(ch, me, postText, 'community post', v, 'removed');
+      }
+    });
+  }
   return { post: { id: post.id, text: post.text, createdAt: post.createdAt, author: publicUser(me) } };
 });
 
@@ -1280,6 +1478,9 @@ async function start() {
   processRenewals();
   await restream.detect();
   console.log(restream.info.available ? `Simulcast: ready (${restream.info.version})` : `Simulcast: off — ${restream.info.reason}`);
+  const hasClaudeKey = process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN || process.env.ANTHROPIC_PROFILE;
+  console.log(!automod.status.available ? `AutoMod: off — ${automod.status.reason}`
+    : `AutoMod: on (${automod.status.model})${hasClaudeKey ? '' : ' — no ANTHROPIC_API_KEY found; it switches itself off if no `ant auth login` sign-in works'}`);
   server.listen(PORT, HOST, () => {
     const proto = useHttps ? 'https' : 'http';
     console.log(`StreamHive is running at ${proto}://localhost:${PORT}`);

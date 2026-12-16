@@ -20,6 +20,9 @@ create table if not exists public.users (
 );
 -- For databases created with an earlier version of this file:
 alter table public.users add column if not exists destinations jsonb;
+-- AutoMod (AI chat moderation): the streamer's settings and the users banned from their chat
+alter table public.users add column if not exists automod jsonb;
+alter table public.users add column if not exists chat_bans jsonb;
 
 create table if not exists public.sessions (
   token       text primary key,

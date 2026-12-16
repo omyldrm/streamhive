@@ -32,6 +32,7 @@ Team 2 · KdG · Problem statement dated 05.11.2026
 - **Simulcast to Twitch, YouTube and TikTok**: link the platforms in Settings with their stream keys, tick where to go live in the studio, and StreamHive pushes the same stream to all of them at once, with a live/failed status per platform. Needs ffmpeg on the server (see below).
 - **Screen sharing with a camera bubble**: share a window, tab or your whole screen (with tab/system audio mixed with your mic), and turn on a camera bubble that viewers see in the corner. The bubble is sent as a separate small video, so it keeps working while you're in another window; a WebRTC data channel tells viewers when it's on. "Stop sharing" switches back to the camera without dropping viewers.
 - **Donate while a streamer is offline**: from the offline channel screen, the Donate button or the 💛 button on Following cards. The donation is tagged "while offline"; when the streamer next goes live they get a summary ("While you were offline, N donations came in") and the messages appear in their chat so they can say thanks.
+- **AutoMod, AI chat moderation**: every chat message, donation message and community post is checked by Claude (Anthropic's AI) for racist and hateful abuse, harassment, sexual harassment, threats, encouraging self-harm, doxxing and scams before others see it. Streamers pick how strict it is, review what it blocked on the **🛡️ Chat moderation** page (`#/moderation`), approve false positives, and time out or ban people. See below.
 - **Light and dark theme** with a toggle in the header (remembered per browser, defaults to the device setting).
 - **Growth and safety**: a Share button for channel links (social media), confidential Report on every channel, a support/feedback/advertising contact form (stored in `data/db.json` under `feedback`), and self-service account deletion.
 - Mobile-first layout with a bottom navigation bar on phones. It can be installed as a web app (manifest included).
@@ -70,6 +71,10 @@ Watching does not need HTTPS. Only going live does.
 | `SUPABASE_URL`, `SUPABASE_SECRET_KEY` | none | Store data in Supabase instead of `db.json` (see below). `SUPABASE_SERVICE_ROLE_KEY` also works. |
 | `SSL_KEY`, `SSL_CERT` | none | Serve over HTTPS |
 | `TURN_URL`, `TURN_USERNAME`, `TURN_CREDENTIAL` | none | TURN relay for viewers behind strict firewalls (comma-separate multiple URLs) |
+| `ANTHROPIC_API_KEY` | none | Claude credentials for AutoMod (or sign in with `ant auth login` instead) |
+| `AI_MODERATION` | on | Set to `off` to switch AutoMod off for the whole server |
+| `AI_MODERATION_MODEL` | `claude-opus-5-5` | The Claude model AutoMod uses |
+| `AUTOMOD_WAIT_MS` | `4000` | Longest a message waits for its AI check before it is shown anyway (and removed later if it was abusive) |
 
 You can put these in a `.env` file next to `server.js` (copy `.env.example`). `.env` is ignored by Git.
 
@@ -108,6 +113,29 @@ The numbers come from each platform's official API (`platform-stats.js`, refresh
 
 Platforms that can't be counted (not set up, failed, or TikTok) show "—" and are left out of the total; the card then says "some can't be counted".
 
+### AutoMod: AI chat moderation
+
+AutoMod (`automod.js`) sends each chat message, donation message and community post to Claude, together with the last few chat messages for context, and gets back a verdict: a severity (`none`, `low`, `medium`, `high`) and the categories it breaks (racial or hateful abuse, harassment, sexual harassment, threats, encouraging self-harm, personal information, spam/scams). Friendly banter and gaming trash talk are not flagged.
+
+What happens to a blocked message:
+
+- **Chat and posts** are held back: the sender gets a polite error, and the message lands in the streamer's moderation log.
+- **Donations** always go through (no lost money), but an abusive message is hidden from the stream.
+- **Timeouts**: high-severity abuse gives a 10-minute timeout from that chat. A second blocked message within 24 hours gives 5 minutes, a third or more gives 30 minutes.
+- **Slow checks**: if the AI takes longer than `AUTOMOD_WAIT_MS` (4 s), the message is shown and then removed ("🛡️ A message was removed by AutoMod") if it turns out to be abusive.
+- **If the AI is unreachable**, messages go through (so chat never stops). The streamer's own messages are never checked.
+
+Streamers control it on **🛡️ Chat moderation** (account menu, dashboard and studio): on/off, strictness (**Relaxed** blocks only severe abuse, **Balanced** also blocks clear insults and harassment, **Strict** also blocks mild insults), a moderation log with blurred message text (click to show), **Approve** (publishes the message and removes the strike), **Keep blocked**, **Timeout** and **Ban**, and a list of current timeouts and bans. They also get a live notification while streaming.
+
+**Setup:** AutoMod needs Claude API credentials on the server, from a Claude Console account (separate from a claude.ai subscription):
+
+- **Option 1:** install the `ant` CLI and run `ant auth login` (browser sign-in, no key to copy). The Anthropic SDK picks it up automatically.
+- **Option 2:** create a key at [platform.claude.com/settings/keys](https://platform.claude.com/settings/keys) and put it in `.env` as `ANTHROPIC_API_KEY=...`.
+
+Then restart the server. The console shows `AutoMod: on (claude-opus-5-5)`. Without credentials AutoMod switches itself off after the first check and the moderation page explains why. The API is billed per use; AutoMod uses `claude-opus-5-5` at low effort, and you can choose another model with `AI_MODERATION_MODEL`. Server-side refusal fallbacks are enabled (if the model declines a message, the API retries it on a fallback model; if that also declines, the message is held for the streamer to review).
+
+In demo mode (opening the HTML files without the server), a small word list stands in for the AI so you can try the flow, and the moderation page shows sample entries.
+
 ### Using Supabase as the database
 
 By default StreamHive saves everything in `data/db.json`. To use a Supabase (PostgreSQL) database instead:
@@ -127,7 +155,7 @@ How it works: `supabase-store.js` loads all tables when the server starts and, a
 npm test
 ```
 
-`test/supabase.test.js` checks the Supabase storage against a local stand-in for Supabase's REST API, including a server restart to prove all data is loaded back. `test/api.test.js` runs an end-to-end API test against a real server instance: accounts, account deletion, contact/report messages, follows, going live, WebRTC signalling permissions, chat, donations and fees, the subscription lifecycle (subscribe / no double charge / upgrade at renewal / cancel / resume), community posts, dashboards and ending a stream.
+`test/automod.test.js` runs the server against a local stand-in for the Claude API (no real calls, nothing billed) and checks held chat messages, timeouts, strictness levels, approving false positives, hidden donation messages, blocked posts, slow checks that remove a message afterwards, refusals, bans, and the request settings (model, structured output, effort, fallbacks). `test/supabase.test.js` checks the Supabase storage against a local stand-in for Supabase's REST API, including a server restart to prove all data is loaded back. `test/api.test.js` runs an end-to-end API test against a real server instance: accounts, account deletion, contact/report messages, follows, going live, WebRTC signalling permissions, chat, donations and fees, the subscription lifecycle (subscribe / no double charge / upgrade at renewal / cancel / resume), community posts, dashboards and ending a stream.
 
 ## Architecture
 
@@ -168,5 +196,5 @@ This is a complete, working product prototype. These parts are deliberately simp
 2. **Scaling video.** Peer-to-peer delivery is ideal for beginners with small audiences. Each viewer uses some of the streamer's upload bandwidth, so expect roughly 5–15 viewers on mobile data and more on good Wi-Fi. For larger audiences, route video through an SFU (for example LiveKit or mediasoup). The browser studio stays exactly the same.
 3. **TURN server.** Some viewers on corporate or mobile networks need a relay. Set the `TURN_*` variables (for example with coturn).
 4. **Database.** Replace the JSON file with PostgreSQL once there are many users.
-5. **Moderation and safety.** Add reporting, chat moderation tools (timeouts, banned words), age rating and content policies.
+5. **Moderation and safety.** Reporting, AutoMod (AI moderation), timeouts and bans are in place. Next steps: a review queue for StreamHive's own moderators, appeals, age rating, and storing the moderation log in the database (it is kept in memory now).
 # streamhive

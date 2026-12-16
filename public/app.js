@@ -128,7 +128,7 @@
     }
   }
 
-  const SSE_EVENTS = ['hello', 'chat', 'viewers', 'live', 'offline', 'alert', 'viewer-joined', 'viewer-left', 'signal', 'notify', 'broadcast-replaced'];
+  const SSE_EVENTS = ['hello', 'chat', 'viewers', 'live', 'offline', 'alert', 'viewer-joined', 'viewer-left', 'signal', 'notify', 'broadcast-replaced', 'chat-remove', 'automod'];
 
   function connectEvents() {
     if (state.mock) {
@@ -914,6 +914,11 @@
     studio.earned += gross - feeOf(gross);
     emit('studio-stats');
   });
+  on('automod', (d) => {
+    const e = d.entry;
+    if (!e || state.path === '/moderation') return;
+    toast(`🛡️ AutoMod ${e.action === 'hidden' ? 'hid a donation message' : e.action === 'removed' ? 'removed a message' : 'held a message'} from ${e.author.displayName}: ${e.label}`, 'info', { href: '#/moderation', label: 'Review' });
+  });
   on('notify', (d) => {
     if (d.kind === 'live') toast(`${d.streamer.displayName} is live: ${d.title}`, 'info', { href: `#/c/${d.streamer.username}`, label: 'Watch' });
   });
@@ -995,6 +1000,7 @@
         <a href="#/dashboard">Creator dashboard</a>
         <a href="premium.html">👑 Hive Pro${me.pro ? ' ✓' : ''}</a>
         <a href="#/support">My support</a>
+        <a href="#/moderation">🛡️ Chat moderation</a>
         <a href="#/settings">Settings</a>
         <button type="button" id="logout-btn">Log out</button>
       </div>`;
@@ -1170,6 +1176,10 @@
     setTimeout(() => el.remove(), 7000);
   }
 
+  function removedHtml(id, label) {
+    return `<div class="msg msg-removed" data-id="${esc(id)}">🛡️ A message was removed by AutoMod${label ? ` <span class="muted">(${esc(label)})</span>` : ''}</div>`;
+  }
+
   function mountChat(el, streamer) {
     el.innerHTML = `
       <div class="chat-head"><span>Live chat</span></div>
@@ -1179,7 +1189,7 @@
     const foot = $('.chat-foot', el);
 
     if (state.me) {
-      foot.innerHTML = `<form class="chat-form"><input name="text" maxlength="300" placeholder="Say something nice…" autocomplete="off" aria-label="Chat message"><button class="btn btn-primary" type="submit">Send</button></form>`;
+      foot.innerHTML = `<form class="chat-form"><input name="text" maxlength="300" placeholder="Say something nice…" autocomplete="off" aria-label="Chat message"><button class="btn btn-primary" type="submit">Send</button></form><p class="chat-note">🛡️ Chat is protected by <a href="#/guidelines">AutoMod</a></p>`;
       const form = $('form', foot);
       const input = $('input', form);
       form.addEventListener('submit', async (e) => {
@@ -1203,16 +1213,17 @@
     }
 
     function html(m) {
+      if (m.kind === 'removed') return removedHtml(m.id, m.removedLabel);
       const u = m.user;
       const name = `<a class="msg-name" href="#/c/${esc(u.username)}" style="color:${esc(u.color)}">${esc(u.displayName)}</a>`;
       const badges = `${u.isStreamer ? '<span class="badge badge-streamer">Streamer</span>' : ''}${proBadge(u)}${tierBadge(u.tier)}`;
       if (m.kind === 'donation') {
-        return `<div class="msg msg-donation">💛 ${badges}${name} donated <strong>${money(m.amount)}</strong>${m.offline ? ' <span class="offline-tag">while offline</span>' : ''}${m.text ? `<div class="msg-text">${esc(m.text)}</div>` : ''}</div>`;
+        return `<div class="msg msg-donation" data-id="${esc(m.id)}">💛 ${badges}${name} donated <strong>${money(m.amount)}</strong>${m.offline ? ' <span class="offline-tag">while offline</span>' : ''}${m.text ? `<div class="msg-text">${esc(m.text)}</div>` : m.hidden ? '<div class="msg-text muted">🛡️ Message hidden by AutoMod</div>' : ''}</div>`;
       }
       if (m.kind === 'subscription') {
         return `<div class="msg msg-sub">⭐ ${name} became a <strong>${esc(tierName(m.tier))}</strong> supporter!</div>`;
       }
-      return `<div class="msg ${u.tier ? `msg-${esc(u.tier)}` : ''}">${badges}${name}<span class="msg-sep">:</span> <span class="msg-text">${esc(m.text)}</span></div>`;
+      return `<div class="msg ${u.tier ? `msg-${esc(u.tier)}` : ''}" data-id="${esc(m.id)}">${badges}${name}<span class="msg-sep">:</span> <span class="msg-text">${esc(m.text)}</span></div>`;
     }
     const seen = new Set();
     function add(m) {
@@ -1236,7 +1247,13 @@
       if (empty) empty.remove();
       add(d.message);
     });
-    return { load, destroy: off };
+    // AutoMod removed a message after it was shown (the AI check finished late)
+    const offRemove = on('chat-remove', (d) => {
+      if (d.streamer !== streamer) return;
+      const el = $$('[data-id]', list).find((x) => x.dataset.id === d.id);
+      if (el) el.outerHTML = removedHtml(d.id, d.label);
+    });
+    return { load, destroy: () => { off(); offRemove(); } };
   }
 
   // =========================================================================
@@ -1309,6 +1326,7 @@
             <h2>Thank you!</h2>
             <p>You donated <strong>${money(r.payment.amount)}</strong> to ${esc(channel.displayName)}. They receive ${money(r.payment.net)}.</p>
             ${r.payment.offline ? `<p class="muted small">🌙 ${esc(channel.displayName)} is offline, so they'll see your donation and message when they're back.</p>` : ''}
+            ${r.payment.messageHidden ? '<p class="muted small">🛡️ AutoMod hid your message because it may break our <a class="accent" href="#/guidelines">community guidelines</a>. Your donation went through.</p>' : ''}
             <p class="muted small">Receipt ${esc(r.payment.id)} · ${fmtDate(r.payment.createdAt)}</p>
             <button class="btn btn-primary" type="button" id="done">${r.payment.offline ? 'Back to the channel' : 'Back to the stream'}</button>
           </div>`;
@@ -2497,6 +2515,7 @@
             <div class="row" id="live-actions"></div>
           </form>
           <div class="card pad simulcast" id="simulcast"><div class="muted small">Loading connected platforms…</div></div>
+          <div class="card pad automod-card" id="automod-card"><div class="muted small">Loading AutoMod…</div></div>
           <div class="card pad tips">
             <h3>Going live in 3 steps</h3>
             <ol>
@@ -2511,6 +2530,9 @@
         </div>
         <aside class="chat" id="chat"></aside>
       </div>`;
+
+    loadAutomodCard(ctx);
+    ctx.cleanup(on('automod', () => loadAutomodCard(ctx)));
 
     const preview = $('#preview');
     const overlay = $('#overlay');
@@ -2909,7 +2931,7 @@
       <section class="section">
         <div class="section-head">
           <h1>Creator dashboard</h1>
-          <a class="btn btn-primary" href="live.html">${d.live ? 'Open studio (live)' : 'Go live'}</a>
+          <div class="row"><a class="btn" href="#/moderation">🛡️ AutoMod</a><a class="btn btn-primary" href="live.html">${d.live ? 'Open studio (live)' : 'Go live'}</a></div>
         </div>
         <div class="stats">
           <div class="stat"><span class="stat-label">Total earned (net)</span><span class="stat-value">${money(t.net)}</span><span class="muted small">${money(t.gross)} gross · ${money(t.fees)} fees (${feePct}%)</span></div>
@@ -3454,6 +3476,7 @@
         <li>Fraudulent payments lead to account suspension and refunds to the payer.</li></ul>`],
       ['privacy', 'Respect privacy', '<ul><li>Don\'t share other people\'s personal information (addresses, phone numbers, private photos).</li><li>Ask permission before filming people who are not part of your stream.</li></ul>'],
       ['age', 'Age', '<p>You must be at least 13 years old to use StreamHive. To send or receive money you must be 18, or have permission from a parent or guardian.</p>'],
+      ['automod', 'AutoMod: AI chat moderation', '<p>Every chat message, donation message and community post is checked by <strong>AutoMod</strong>, our AI moderator, before others see it. It blocks racist and hateful abuse, harassment and bullying, sexual harassment, threats, encouraging self-harm, sharing personal information and scams. Severe or repeated abuse gives an automatic timeout from that chat (5 to 30 minutes).</p><p>Streamers choose how strict AutoMod is on their channel (Relaxed, Balanced or Strict), see everything it blocked, and can approve messages it got wrong or time out and ban people themselves. AI can make mistakes — friendly banter should go through, and you can always use <strong>Report</strong> for anything it missed.</p>'],
       ['enforce', 'Reporting and enforcement', '<p>Use <strong>Report</strong> on any channel to tell us about a problem. Reports are confidential. Our moderators review them and may remove content, end a stream, or suspend or ban accounts depending on how serious the violation is and whether it happened before. If you think we made a mistake, contact us through the <a class="accent" href="#/help">help center</a>.</p>'],
     ];
     app.innerHTML = docPage('Community guidelines', 'How we keep StreamHive a safe and friendly place for streamers and viewers.', sections);
@@ -3524,8 +3547,8 @@
         <li><strong>Messages to us:</strong> support, feedback and report messages, and your email address if you give one.</li>
         <li><strong>Chat:</strong> recent chat messages are kept in memory to show the chat history, and are not stored permanently.</li></ul>`],
       ['video', 'Your video and audio', '<p>Live video travels directly from the streamer\'s device to each viewer (peer-to-peer). StreamHive does not record or store streams. Only a small preview image (thumbnail) is kept while you are live so viewers can find your stream. To set up the direct connection, devices exchange network addresses through a connection-helper (STUN) server.</p>'],
-      ['why', 'Why we use it', '<ul><li>To run your account and show your channel.</li><li>To process donations and monthly support, and keep payment records we are legally required to keep.</li><li>To keep the platform safe: moderation, fraud prevention and handling reports.</li><li>To answer your messages.</li></ul>'],
-      ['share', 'Who we share it with', '<p>We don\'t sell your personal data. We share it only with the payment provider (to process payments), hosting providers (to run the service), and authorities when the law requires it.</p>'],
+      ['why', 'Why we use it', '<ul><li>To run your account and show your channel.</li><li>To process donations and monthly support, and keep payment records we are legally required to keep.</li><li>To keep the platform safe: moderation, fraud prevention and handling reports. Chat messages, donation messages and community posts are checked by AutoMod, an AI moderator (Anthropic\'s Claude), together with a few recent chat messages for context and the display names involved. Messages it blocks are shown to the streamer of that channel for review.</li><li>To answer your messages.</li></ul>'],
+      ['share', 'Who we share it with', '<p>We don\'t sell your personal data. We share it only with the payment provider (to process payments), hosting providers (to run the service), Anthropic (the AI provider that checks chat messages for abuse), and authorities when the law requires it.</p>'],
       ['storage', 'Cookies and local storage', '<p>We don\'t use advertising or tracking cookies. Your browser stores your login session and your last stream title locally so you stay logged in.</p>'],
       ['keep', 'How long we keep it', '<p>Your account data is kept until you delete your account. Payment records are kept for the period required by accounting law, without your profile details.</p>'],
       ['rights', 'Your rights', '<p>Under the GDPR you can access, correct, export or delete your data, and object to how we use it. Delete your account in <a class="accent" href="#/settings">Settings</a>, or contact us through the <a class="accent" href="#/help">help center</a> for anything else. You can also file a complaint with the Belgian Data Protection Authority.</p>'],
@@ -4256,6 +4279,223 @@
     });
   }
 
+  // =========================================================================
+  // AutoMod: AI chat moderation
+  // =========================================================================
+  const AUTOMOD_LEVEL_INFO = {
+    relaxed: ['Relaxed', 'Only blocks severe abuse: slurs, threats, sexual harassment.'],
+    balanced: ['Balanced', 'Blocks clear insults, harassment and hate. Recommended.'],
+    strict: ['Strict', 'Also blocks mild insults and borderline messages. Good for family-friendly streams.'],
+  };
+
+  async function loadAutomodCard(ctx) {
+    const el = $('#automod-card');
+    if (!el) return;
+    let d;
+    try {
+      d = await api('/me/automod');
+    } catch {
+      el.hidden = true;
+      return;
+    }
+    if (!ctx.alive() || !el.isConnected) return;
+    const open = d.log.filter((e) => e.status === 'open').length;
+    const active = d.settings.enabled && d.status.available;
+    el.innerHTML = `
+      <div class="automod-head">
+        <h3>🛡️ AutoMod</h3>
+        <span class="automod-pill ${active ? 'on' : 'off'}">${active ? `On · ${esc(AUTOMOD_LEVEL_INFO[d.settings.level][0])}` : 'Off'}</span>
+      </div>
+      <p class="muted small">${d.status.available
+        ? 'AI checks every chat message, donation message and post for racist abuse, harassment, threats and other hate before it shows up.'
+        : esc(d.status.reason || 'AI moderation is not available on this server.')}</p>
+      <div class="row"><a class="btn" href="#/moderation">Open moderation${open ? ` <span class="count-badge">${open}</span>` : ''}</a></div>`;
+  }
+
+  async function pageModeration(ctx) {
+    if (!state.me) return loginWall('Chat moderation', 'Log in to manage AutoMod for your channel.');
+    app.innerHTML = '<div class="loading">Loading AutoMod…</div>';
+    let d;
+    try {
+      d = await api('/me/automod');
+    } catch (err) {
+      app.innerHTML = `<section class="empty-page"><h1>Couldn't load AutoMod</h1><p class="muted">${esc(err.message)}</p></section>`;
+      return;
+    }
+    if (!ctx.alive()) return;
+    let filter = 'open';
+    const s = d.settings;
+    app.innerHTML = `
+      <section class="section narrow moderation">
+        <div class="section-head">
+          <div>
+            <p class="eyebrow">Safety</p>
+            <h1>🛡️ AutoMod</h1>
+            <p class="muted">AI that keeps your chat safe. Every chat message, donation message and community post on your channel is checked for racist or hateful abuse, harassment, sexual harassment, threats, encouraging self-harm, doxxing and scams — before your viewers see it.</p>
+          </div>
+        </div>
+        ${d.status.available ? '' : `<div class="offline-note">⚠️ <span><strong>AutoMod is not running on this server.</strong> ${esc(d.status.reason || '')}</span></div>`}
+        <section class="card pad form" id="automod-settings">
+          <label class="switch-row">
+            <input type="checkbox" id="automod-enabled" ${s.enabled ? 'checked' : ''}>
+            <span><strong>Moderate my chat with AutoMod</strong><br><span class="muted small">Your own messages are never checked.</span></span>
+          </label>
+          <div class="level-picker" role="radiogroup" aria-label="Strictness">
+            ${Object.entries(AUTOMOD_LEVEL_INFO).map(([k, [name, desc]]) => `
+              <label class="level-opt ${s.level === k ? 'active' : ''}">
+                <input type="radio" name="level" value="${k}" ${s.level === k ? 'checked' : ''}>
+                <strong>${name}</strong><span class="muted small">${desc}</span>
+              </label>`).join('')}
+          </div>
+          <p class="muted small">What happens: blocked messages are held back and land in the log below. Severe abuse gives a 10-minute timeout; repeat offenders get 5 and then 30 minutes. Donations always go through, but an abusive message is hidden. If AutoMod got it wrong, press <strong>Approve</strong> to publish the message and undo the strike.</p>
+        </section>
+
+        <section class="card pad">
+          <div class="automod-head">
+            <h3>Moderation log</h3>
+            <div class="chips" id="log-filter">
+              <button class="chip active" type="button" data-f="open">To review</button>
+              <button class="chip" type="button" data-f="all">All</button>
+            </div>
+          </div>
+          <div id="mod-log"></div>
+        </section>
+
+        <section class="card pad">
+          <h3>Timeouts &amp; bans</h3>
+          <form class="form-row" id="ban-form">
+            <input class="grow" name="username" placeholder="username" autocomplete="off" aria-label="Username" required>
+            <button class="btn" type="submit" data-action="timeout">Timeout 10 min</button>
+            <button class="btn btn-danger" type="submit" data-action="ban">Ban</button>
+          </form>
+          <div id="ban-list"></div>
+        </section>
+      </section>`;
+
+    const logEl = $('#mod-log');
+    function renderLog() {
+      const items = d.log.filter((e) => filter === 'all' || e.status === 'open');
+      if (!items.length) {
+        logEl.innerHTML = `<div class="empty-state small muted">${filter === 'open' ? '✨ Nothing to review. Your chat is looking friendly.' : 'AutoMod has not blocked anything yet.'}</div>`;
+        return;
+      }
+      const where = { 'live chat': '💬 Chat', 'donation message': '💛 Donation', 'community post': '📝 Post' };
+      const action = { held: 'Held', removed: 'Removed', hidden: 'Hidden' };
+      logEl.innerHTML = items.map((e) => `
+        <article class="mod-item sev-${esc(e.severity)} ${e.status !== 'open' ? 'done' : ''}" data-id="${esc(e.id)}">
+          <div class="mod-top">
+            ${avatar(e.author)}
+            <div class="grow">
+              <strong>${esc(e.author.displayName)}</strong> <span class="muted small">@${esc(e.author.username)} · ${esc(where[e.where] || e.where)} · ${esc(ago(e.at))}</span>
+              <div class="mod-tags"><span class="mod-tag">${esc(e.label)}</span><span class="mod-sev">${esc(e.severity)}</span><span class="muted small">${esc(action[e.action] || e.action)}${e.timeoutMinutes ? ` · timed out ${e.timeoutMinutes} min` : ''}${e.status !== 'open' ? ` · ${esc(e.status)}` : ''}</span></div>
+            </div>
+          </div>
+          <button class="mod-text" type="button" title="Click to show the message">
+            <span class="blurred">${esc(e.text)}</span><span class="reveal-hint small">Show message</span>
+          </button>
+          ${e.reason ? `<p class="muted small">AI: ${esc(e.reason)}</p>` : ''}
+          ${e.status === 'open' ? `<div class="row">
+            <button class="btn btn-sm" type="button" data-do="approve">✓ Approve</button>
+            <button class="btn btn-sm" type="button" data-do="dismiss">Keep blocked</button>
+            ${e.author.username ? `<button class="btn btn-sm" type="button" data-do="timeout" data-user="${esc(e.author.username)}">Timeout 10 min</button>
+            <button class="btn btn-sm btn-danger" type="button" data-do="ban" data-user="${esc(e.author.username)}">Ban</button>` : ''}
+          </div>` : ''}
+        </article>`).join('');
+    }
+    function renderBans() {
+      const rows = [
+        ...d.timeouts.map((t) => `<div class="ban-row">${avatar(t.user)}<span class="grow"><strong>${esc(t.user.displayName)}</strong> <span class="muted small">timed out until ${esc(new Date(t.until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))}</span></span><button class="btn btn-sm" type="button" data-lift="untimeout" data-user="${esc(t.user.username)}">Lift</button></div>`),
+        ...d.bans.map((u) => `<div class="ban-row">${avatar(u)}<span class="grow"><strong>${esc(u.displayName)}</strong> <span class="muted small">banned</span></span><button class="btn btn-sm" type="button" data-lift="unban" data-user="${esc(u.username)}">Unban</button></div>`),
+      ];
+      $('#ban-list').innerHTML = rows.length ? rows.join('') : '<p class="muted small">Nobody is timed out or banned.</p>';
+    }
+    async function refresh() {
+      try {
+        const n = await api('/me/automod');
+        if (!ctx.alive()) return;
+        d = n;
+        renderLog();
+        renderBans();
+      } catch { /* keep what we have */ }
+    }
+    async function moderate(username, actionName, minutes) {
+      await api('/me/chat-moderation', { method: 'POST', body: { username, action: actionName, minutes } });
+      const msg = { timeout: `${username} is timed out for 10 minutes.`, ban: `${username} is banned from your chat.`, untimeout: `Timeout lifted for ${username}.`, unban: `${username} is unbanned.` };
+      toast(msg[actionName], 'success');
+      await refresh();
+    }
+    renderLog();
+    renderBans();
+
+    async function saveSettings(body) {
+      try {
+        const r = await api('/me/automod', { method: 'PUT', body });
+        d.settings = r.settings;
+        toast('AutoMod settings saved.', 'success');
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    }
+    $('#automod-enabled').addEventListener('change', (e) => saveSettings({ enabled: e.target.checked }));
+    $$('.level-opt input').forEach((r) => r.addEventListener('change', () => {
+      $$('.level-opt').forEach((l) => l.classList.toggle('active', $('input', l).checked));
+      saveSettings({ level: r.value });
+    }));
+    $$('#log-filter .chip').forEach((b) => b.addEventListener('click', () => {
+      filter = b.dataset.f;
+      $$('#log-filter .chip').forEach((x) => x.classList.toggle('active', x === b));
+      renderLog();
+    }));
+    logEl.addEventListener('click', async (e) => {
+      const reveal = e.target.closest('.mod-text');
+      if (reveal) {
+        reveal.classList.toggle('revealed');
+        return;
+      }
+      const btn = e.target.closest('[data-do]');
+      if (!btn) return;
+      const id = btn.closest('.mod-item').dataset.id;
+      btn.disabled = true;
+      try {
+        if (btn.dataset.do === 'approve' || btn.dataset.do === 'dismiss') {
+          await api(`/me/automod/${id}/${btn.dataset.do}`, { method: 'POST' });
+          toast(btn.dataset.do === 'approve' ? 'Approved: the message is published and the strike is removed.' : 'The message stays blocked.', 'success');
+          await refresh();
+        } else {
+          if (btn.dataset.do === 'ban' && !window.confirm(`Ban ${btn.dataset.user} from your chat?`)) return;
+          await moderate(btn.dataset.user, btn.dataset.do, 10);
+        }
+      } catch (err) {
+        toast(err.message, 'error');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+    $('#ban-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const input = $('[name=username]', e.target);
+      const username = input.value.trim().replace(/^@/, '');
+      if (!username) return;
+      const actionName = (e.submitter && e.submitter.dataset.action) || 'timeout';
+      try {
+        await moderate(username, actionName, 10);
+        input.value = '';
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+    $('#ban-list').addEventListener('click', async (e) => {
+      const b = e.target.closest('[data-lift]');
+      if (!b) return;
+      try {
+        await moderate(b.dataset.user, b.dataset.lift);
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+    ctx.cleanup(on('automod', () => refresh()));
+  }
+
   function pageNotFound() {
     app.innerHTML = '<section class="empty-page"><h1>Page not found</h1><a class="btn btn-primary" href="browse.html">Back to browse</a></section>';
   }
@@ -4283,6 +4523,7 @@
     [/^\/dashboard\/?$/, pageDashboard, null],
     [/^\/support\/?$/, pageSupport, 'support'],
     [/^\/settings\/?$/, pageSettings, null],
+    [/^\/moderation\/?$/, pageModeration, null],
   ];
   const PAGE_DEFAULTS = { browse: '/browse', following: '/following', live: '/live', about: '/about-us', contact: '/contact', premium: '/premium', presets: '/presets' };
   const FILE_ROUTES = { 'index.html': '#/', 'browse.html': '#/browse', 'following.html': '#/following', 'live.html': '#/live', 'about.html': '#/about-us', 'contact.html': '#/contact', 'premium.html': '#/premium', 'presets.html': '#/presets' };

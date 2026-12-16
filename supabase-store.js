@@ -16,7 +16,7 @@ const TABLES = [
     name: 'users', pk: ['id'], order: 'created_at.asc,id.asc',
     cols: [['id', 'id'], ['username', 'username'], ['displayName', 'display_name'], ['bio', 'bio', ''], ['salt', 'salt'],
       ['passHash', 'pass_hash'], ['createdAt', 'created_at'], ['premium', 'premium', null],
-      ['destinations', 'destinations', null]],
+      ['destinations', 'destinations', null], ['automod', 'automod', null], ['chatBans', 'chat_bans', null]],
     list: (db) => Object.values(db.users),
     put: (db, o) => { db.users[o.id] = o; },
   },

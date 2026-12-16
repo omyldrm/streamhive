@@ -122,7 +122,7 @@ before(async () => {
   server = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
     // SUPABASE_URL is blanked so tests never touch a real Supabase project configured in .env
     env: {
-      ...process.env, PORT: String(PORT), HOST: '127.0.0.1', DATA_DIR, SUPABASE_URL: '',
+      ...process.env, PORT: String(PORT), HOST: '127.0.0.1', DATA_DIR, SUPABASE_URL: '', AI_MODERATION: 'off',
       // Simulcast runs against a stand-in for ffmpeg that writes files instead of pushing RTMP.
       RESTREAM_FFMPEG_SCRIPT: path.join(__dirname, 'fake-ffmpeg.js'), RESTREAM_TEST_OUTPUT_DIR: RESTREAM_DIR,
       // Viewer counts come from a local stand-in for the Twitch and YouTube APIs.

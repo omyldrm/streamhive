@@ -112,7 +112,7 @@ function startServer() {
   return new Promise((resolve, reject) => {
     const p = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
       env: {
-        ...process.env, PORT: String(PORT), HOST: '127.0.0.1', DATA_DIR,
+        ...process.env, PORT: String(PORT), HOST: '127.0.0.1', DATA_DIR, AI_MODERATION: 'off',
         SUPABASE_URL: `http://127.0.0.1:${fakePort}`, SUPABASE_SECRET_KEY: KEY, SUPABASE_SERVICE_ROLE_KEY: '',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
