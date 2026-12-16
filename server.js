@@ -505,6 +505,7 @@ function route(method, pattern, handler) {
 // API routes
 // ---------------------------------------------------------------------------
 route('GET', '/config', () => ({
+  automod: { provider: automod.status.provider },
   iceServers: iceServers(),
   tiers: Object.values(TIERS),
   categories: CATEGORIES,
@@ -1478,9 +1479,11 @@ async function start() {
   processRenewals();
   await restream.detect();
   console.log(restream.info.available ? `Simulcast: ready (${restream.info.version})` : `Simulcast: off — ${restream.info.reason}`);
-  const hasClaudeKey = process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN || process.env.ANTHROPIC_PROFILE;
-  console.log(!automod.status.available ? `AutoMod: off — ${automod.status.reason}`
-    : `AutoMod: on (${automod.status.model})${hasClaudeKey ? '' : ' — no ANTHROPIC_API_KEY found; it switches itself off if no `ant auth login` sign-in works'}`);
+  // AutoMod: check the AI is reachable (Ollama keeps being re-checked until it is)
+  await automod.detect();
+  const am = automod.status;
+  if (am.available) console.log(`AutoMod: on (${am.provider === 'claude' ? 'Claude' : 'Ollama, local'}: ${am.model})`);
+  else if (process.env.AI_MODERATION === 'off') console.log(`AutoMod: off — ${am.reason}`);
   server.listen(PORT, HOST, () => {
     const proto = useHttps ? 'https' : 'http';
     console.log(`StreamHive is running at ${proto}://localhost:${PORT}`);

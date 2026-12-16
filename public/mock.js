@@ -272,7 +272,7 @@ window.StreamHiveMock = (() => {
     let m;
 
     if (p === '/config') {
-      return { iceServers: [], tiers: TIERS, categories: CATEGORIES, platformFee: FEE, donation: { min: 100, max: 50000 }, paymentsMode: 'demo', pro: PRO };
+      return { automod: { provider: 'ollama' }, iceServers: [], tiers: TIERS, categories: CATEGORIES, platformFee: FEE, donation: { min: 100, max: 50000 }, paymentsMode: 'demo', pro: PRO };
     }
     if (p === '/me' && method === 'GET') return { user: meUser() };
     if (p === '/auth/register' || p === '/auth/login') {

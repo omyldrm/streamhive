@@ -1,14 +1,19 @@
 'use strict';
 /*
- * AutoMod — AI moderation for chat messages, donation messages and community posts, using Claude
- * through the official Anthropic SDK (@anthropic-ai/sdk).
+ * AutoMod — AI moderation for chat messages, donation messages and community posts.
+ *
+ * Two AI providers:
+ *  - "ollama" (default): a free, open model running on this computer through Ollama (ollama.com).
+ *    No account or API key, and messages never leave the machine. OLLAMA_MODEL picks the model.
+ *  - "claude": Claude through the official Anthropic SDK (@anthropic-ai/sdk). Needs a Claude Console
+ *    account: ANTHROPIC_API_KEY (e.g. in .env) or an `ant auth login` profile. Billed per use.
+ * AI_MODERATION_PROVIDER picks one; by default Claude is used only when Claude credentials are set.
  *
  * Each message is classified with structured outputs into a severity (none / low / medium / high) and
  * categories (hate, harassment, sexual, threat, self_harm, personal_info, spam). The streamer's strictness
  * level decides from which severity a message is blocked.
  *
- * Credentials: the SDK reads ANTHROPIC_API_KEY (e.g. from .env) or an `ant auth login` profile.
- * AI_MODERATION=off switches AutoMod off; AI_MODERATION_MODEL picks another model (default claude-opus-5-5).
+ * AI_MODERATION=off switches AutoMod off.
  */
 
 const CATEGORIES = ['hate', 'harassment', 'sexual', 'threat', 'self_harm', 'personal_info', 'spam'];
@@ -59,8 +64,9 @@ const VERDICT_SCHEMA = {
   additionalProperties: false,
 };
 
-// Models that support server-side refusal fallbacks (recommended for them)
+// Claude models that support server-side refusal fallbacks (recommended for them)
 const FALLBACK_MODELS = /^claude-(opus-5-5|opus-5|fable-5-[12]|sonnet-5-5)$/;
+const DEFAULT_OLLAMA_MODEL = 'qwen2.5:7b';
 
 function isBlocked(verdict, level = 'balanced') {
   if (!verdict || verdict.severity === 'none') return false;
@@ -68,53 +74,135 @@ function isBlocked(verdict, level = 'balanced') {
 }
 const mainLabel = (verdict) => (verdict && verdict.categories && verdict.categories[0] ? CATEGORY_LABELS[verdict.categories[0]] : 'Breaks the community guidelines');
 
+function pickProvider(env) {
+  const p = String(env.AI_MODERATION_PROVIDER || '').toLowerCase();
+  if (p === 'claude' || p === 'anthropic') return 'claude';
+  if (p === 'ollama') return 'ollama';
+  return env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN || env.ANTHROPIC_PROFILE ? 'claude' : 'ollama';
+}
+
+// Turn the model's JSON answer into a clean verdict (or null if it is unusable).
+function parseVerdict(raw) {
+  try {
+    const v = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!v || !Object.prototype.hasOwnProperty.call(SEVERITY_RANK, v.severity)) return null;
+    const categories = Array.isArray(v.categories) ? v.categories.filter((c) => CATEGORIES.includes(c)) : [];
+    return { severity: v.severity, categories: v.severity === 'none' ? [] : categories, reason: String(v.reason || '').slice(0, 200) };
+  } catch {
+    return null;
+  }
+}
+
 function createAutoMod({ env = process.env, client = null, log = console } = {}) {
   const off = env.AI_MODERATION === 'off';
-  const model = env.AI_MODERATION_MODEL || 'claude-opus-5-5';
+  const provider = pickProvider(env);
+  const ollamaUrl = String(env.OLLAMA_URL || 'http://127.0.0.1:11434').replace(/\/+$/, '');
+  const model = provider === 'claude'
+    ? env.AI_MODERATION_MODEL || 'claude-opus-5-5'
+    : env.OLLAMA_MODEL || env.AI_MODERATION_MODEL || DEFAULT_OLLAMA_MODEL;
   const status = {
     available: !off,
+    provider,
     model,
     reason: off ? 'AutoMod is switched off on this server (AI_MODERATION=off).' : '',
   };
   let sdk = null;
   let anthropic = client;
-
-  function getClient() {
-    if (!anthropic) {
-      sdk = require('@anthropic-ai/sdk');
-      const Anthropic = sdk.default || sdk;
-      anthropic = new Anthropic({ maxRetries: 1, timeout: 20 * 1000 });
-    }
-    return anthropic;
-  }
+  let recheck = null;
 
   function markUnavailable(reason) {
-    if (status.available) log.error(`AutoMod: ${reason}`);
+    if (status.available || status.reason !== reason) log.error(`AutoMod: off — ${reason}`);
     status.available = false;
     status.reason = reason;
+    // Ollama may simply not be started yet: keep checking so AutoMod turns on by itself when it is.
+    if (provider === 'ollama' && !recheck) {
+      recheck = setInterval(() => { detect().catch(() => {}); }, Number(env.AUTOMOD_RECHECK_MS) || 30 * 1000);
+      recheck.unref();
+    }
+  }
+  function markAvailable() {
+    if (!status.available) log.log(`AutoMod: on (${provider}: ${model})`);
+    status.available = true;
+    status.reason = '';
+    if (recheck) {
+      clearInterval(recheck);
+      recheck = null;
+    }
   }
 
-  // Returns { severity, categories, reason } or null when the message could not be checked.
-  async function review({ text, author, channel, where = 'live chat', recent = [] }) {
-    if (!status.available) return null;
+  const ollamaMissing = `Ollama is not running. Install it from ollama.com (free), then run \`ollama pull ${model}\`. AutoMod turns on by itself once Ollama is running.`;
+  const modelMissing = `The AI model is not downloaded yet. Run \`ollama pull ${model}\` (one time, about 5 GB).`;
+
+  // Checks that the AI is reachable. Called at start-up; for Ollama also every 30 s while it is missing.
+  async function detect() {
+    if (off || provider !== 'ollama') return status;
+    try {
+      const res = await fetch(`${ollamaUrl}/api/tags`, { signal: AbortSignal.timeout(3000) });
+      const data = await res.json();
+      const names = (data.models || []).flatMap((m) => [m.name, m.model]);
+      const want = model.includes(':') ? model : `${model}:latest`;
+      if (!names.includes(model) && !names.includes(want)) markUnavailable(modelMissing);
+      else markAvailable();
+    } catch {
+      markUnavailable(ollamaMissing);
+    }
+    return status;
+  }
+
+  function prompt({ text, author, channel, where, recent }) {
     // Users can't close or fake our tags: neutralise them in everything they wrote.
     const safe = (v) => String(v).replace(/<(\/?)(message|context)/gi, '‹$1$2');
-    text = safe(text);
-    author = safe(author);
     const history = recent.length
       ? recent.map((m) => `- ${safe(m.author)}: ${safe(m.text)}`).join('\n')
       : '(no earlier messages)';
-    const content = `<context>
+    return `<context>
 Channel: ${channel}
 Where: ${where}
 Recent chat, oldest first:
 ${history}
 </context>
 
-<message author="${String(author).replace(/"/g, "'")}">
-${text}
+<message author="${safe(author).replace(/"/g, "'")}">
+${safe(text)}
 </message>`;
+  }
 
+  // --- Ollama: local open model, structured output via a JSON schema --------------------------
+  async function reviewOllama(content) {
+    let res;
+    try {
+      res = await fetch(`${ollamaUrl}/api/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model,
+          stream: false,
+          format: VERDICT_SCHEMA,
+          keep_alive: '30m', // keep the model loaded so checks stay fast
+          options: { temperature: 0 },
+          messages: [{ role: 'system', content: SYSTEM_PROMPT }, { role: 'user', content }],
+        }),
+        signal: AbortSignal.timeout(60 * 1000),
+      });
+    } catch (e) {
+      if (e && e.name === 'TimeoutError') log.error('AutoMod: the local AI took too long to answer.');
+      else markUnavailable(ollamaMissing);
+      return null;
+    }
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 404) {
+      markUnavailable(modelMissing);
+      return null;
+    }
+    if (!res.ok) {
+      log.error(`AutoMod: Ollama error ${res.status} (${data.error || 'unknown'})`);
+      return null;
+    }
+    return parseVerdict(data.message && data.message.content);
+  }
+
+  // --- Claude: Anthropic SDK, structured outputs, refusal fallbacks -----------------------------
+  async function reviewClaude(content) {
     const params = {
       model,
       max_tokens: 2048,
@@ -123,14 +211,17 @@ ${text}
       output_config: { effort: 'low', format: { type: 'json_schema', schema: VERDICT_SCHEMA } },
       messages: [{ role: 'user', content }],
     };
-
     let response;
     try {
-      const c = getClient();
+      if (!anthropic) {
+        sdk = require('@anthropic-ai/sdk');
+        const Anthropic = sdk.default || sdk;
+        anthropic = new Anthropic({ maxRetries: 1, timeout: 20 * 1000 });
+      }
       response = FALLBACK_MODELS.test(model)
         // If the model's safety classifiers decline, the API re-runs the request on a recommended fallback model.
-        ? await c.beta.messages.create({ ...params, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' })
-        : await c.messages.create(params);
+        ? await anthropic.beta.messages.create({ ...params, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' })
+        : await anthropic.messages.create(params);
     } catch (e) {
       const Anthropic = sdk && (sdk.default || sdk);
       if (Anthropic && (e instanceof Anthropic.AuthenticationError || e instanceof Anthropic.PermissionDeniedError)) {
@@ -144,28 +235,23 @@ ${text}
       }
       return null;
     }
-
     if (response.stop_reason === 'refusal') {
       // Even the fallback declined to process it: hold it for the streamer to review.
       return { severity: 'medium', categories: [], reason: 'The AI moderator declined to process this message; please review it.' };
     }
     if (response.stop_reason === 'max_tokens') return null;
     const block = response.content.find((b) => b.type === 'text');
-    if (!block) return null;
-    try {
-      const v = JSON.parse(block.text);
-      if (!SEVERITY_RANK.hasOwnProperty(v.severity)) return null;
-      return {
-        severity: v.severity,
-        categories: Array.isArray(v.categories) ? v.categories.filter((c) => CATEGORIES.includes(c)) : [],
-        reason: String(v.reason || '').slice(0, 200),
-      };
-    } catch {
-      return null;
-    }
+    return block ? parseVerdict(block.text) : null;
   }
 
-  return { review, status };
+  // Returns { severity, categories, reason } or null when the message could not be checked.
+  async function review({ text, author, channel, where = 'live chat', recent = [] }) {
+    if (!status.available) return null;
+    const content = prompt({ text, author, channel, where, recent });
+    return provider === 'claude' ? reviewClaude(content) : reviewOllama(content);
+  }
+
+  return { review, status, detect };
 }
 
 module.exports = { createAutoMod, isBlocked, mainLabel, CATEGORY_LABELS, LEVELS, SEVERITY_RANK };

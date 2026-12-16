@@ -32,7 +32,7 @@ Team 2 · KdG · Problem statement dated 05.11.2026
 - **Simulcast to Twitch, YouTube and TikTok**: link the platforms in Settings with their stream keys, tick where to go live in the studio, and StreamHive pushes the same stream to all of them at once, with a live/failed status per platform. Needs ffmpeg on the server (see below).
 - **Screen sharing with a camera bubble**: share a window, tab or your whole screen (with tab/system audio mixed with your mic), and turn on a camera bubble that viewers see in the corner. The bubble is sent as a separate small video, so it keeps working while you're in another window; a WebRTC data channel tells viewers when it's on. "Stop sharing" switches back to the camera without dropping viewers.
 - **Donate while a streamer is offline**: from the offline channel screen, the Donate button or the 💛 button on Following cards. The donation is tagged "while offline"; when the streamer next goes live they get a summary ("While you were offline, N donations came in") and the messages appear in their chat so they can say thanks.
-- **AutoMod, AI chat moderation**: every chat message, donation message and community post is checked by Claude (Anthropic's AI) for racist and hateful abuse, harassment, sexual harassment, threats, encouraging self-harm, doxxing and scams before others see it. Streamers pick how strict it is, review what it blocked on the **🛡️ Chat moderation** page (`#/moderation`), approve false positives, and time out or ban people. See below.
+- **AutoMod, AI chat moderation**: every chat message, donation message and community post is checked by AI (a free local model through Ollama, or Claude) for racist and hateful abuse, harassment, sexual harassment, threats, encouraging self-harm, doxxing and scams before others see it. Streamers pick how strict it is, review what it blocked on the **🛡️ Chat moderation** page (`#/moderation`), approve false positives, and time out or ban people. See below.
 - **Light and dark theme** with a toggle in the header (remembered per browser, defaults to the device setting).
 - **Growth and safety**: a Share button for channel links (social media), confidential Report on every channel, a support/feedback/advertising contact form (stored in `data/db.json` under `feedback`), and self-service account deletion.
 - Mobile-first layout with a bottom navigation bar on phones. It can be installed as a web app (manifest included).
@@ -71,8 +71,10 @@ Watching does not need HTTPS. Only going live does.
 | `SUPABASE_URL`, `SUPABASE_SECRET_KEY` | none | Store data in Supabase instead of `db.json` (see below). `SUPABASE_SERVICE_ROLE_KEY` also works. |
 | `SSL_KEY`, `SSL_CERT` | none | Serve over HTTPS |
 | `TURN_URL`, `TURN_USERNAME`, `TURN_CREDENTIAL` | none | TURN relay for viewers behind strict firewalls (comma-separate multiple URLs) |
-| `ANTHROPIC_API_KEY` | none | Claude credentials for AutoMod (or sign in with `ant auth login` instead) |
 | `AI_MODERATION` | on | Set to `off` to switch AutoMod off for the whole server |
+| `AI_MODERATION_PROVIDER` | automatic | `ollama` (free local model) or `claude`. Automatic: Claude when Claude credentials are set, otherwise Ollama |
+| `OLLAMA_URL`, `OLLAMA_MODEL` | `http://127.0.0.1:11434`, `qwen2.5:7b` | Where Ollama runs and which model AutoMod uses |
+| `ANTHROPIC_API_KEY` | none | Claude credentials, only for the Claude provider (or sign in with `ant auth login` instead) |
 | `AI_MODERATION_MODEL` | `claude-opus-5-5` | The Claude model AutoMod uses |
 | `AUTOMOD_WAIT_MS` | `4000` | Longest a message waits for its AI check before it is shown anyway (and removed later if it was abusive) |
 
@@ -115,7 +117,7 @@ Platforms that can't be counted (not set up, failed, or TikTok) show "—" and a
 
 ### AutoMod: AI chat moderation
 
-AutoMod (`automod.js`) sends each chat message, donation message and community post to Claude, together with the last few chat messages for context, and gets back a verdict: a severity (`none`, `low`, `medium`, `high`) and the categories it breaks (racial or hateful abuse, harassment, sexual harassment, threats, encouraging self-harm, personal information, spam/scams). Friendly banter and gaming trash talk are not flagged.
+AutoMod (`automod.js`) sends each chat message, donation message and community post to an AI model, together with the last few chat messages for context, and gets back a verdict: a severity (`none`, `low`, `medium`, `high`) and the categories it breaks (racial or hateful abuse, harassment, sexual harassment, threats, encouraging self-harm, personal information, spam/scams). Friendly banter and gaming trash talk are not flagged.
 
 What happens to a blocked message:
 
@@ -127,12 +129,15 @@ What happens to a blocked message:
 
 Streamers control it on **🛡️ Chat moderation** (account menu, dashboard and studio): on/off, strictness (**Relaxed** blocks only severe abuse, **Balanced** also blocks clear insults and harassment, **Strict** also blocks mild insults), a moderation log with blurred message text (click to show), **Approve** (publishes the message and removes the strike), **Keep blocked**, **Timeout** and **Ban**, and a list of current timeouts and bans. They also get a live notification while streaming.
 
-**Setup:** AutoMod needs Claude API credentials on the server, from a Claude Console account (separate from a claude.ai subscription):
+**Setup (free, no account):** by default AutoMod runs a free, open AI model on your own computer with [Ollama](https://ollama.com). Messages never leave the machine and nothing is billed.
 
-- **Option 1:** install the `ant` CLI and run `ant auth login` (browser sign-in, no key to copy). The Anthropic SDK picks it up automatically.
-- **Option 2:** create a key at [platform.claude.com/settings/keys](https://platform.claude.com/settings/keys) and put it in `.env` as `ANTHROPIC_API_KEY=...`.
+1. Install Ollama: download it from [ollama.com/download](https://ollama.com/download), or run `winget install Ollama.Ollama` on Windows. It starts in the background by itself.
+2. Download the model once (about 5 GB): `ollama pull qwen2.5:7b`
+3. Start StreamHive. The console shows `AutoMod: on (Ollama, local: qwen2.5:7b)`. If Ollama isn't running yet, AutoMod is off, the moderation page explains how to fix it, and it turns on by itself within 30 seconds once Ollama runs.
 
-Then restart the server. The console shows `AutoMod: on (claude-opus-5-5)`. Without credentials AutoMod switches itself off after the first check and the moderation page explains why. The API is billed per use; AutoMod uses `claude-opus-5-5` at low effort, and you can choose another model with `AI_MODERATION_MODEL`. Server-side refusal fallbacks are enabled (if the model declines a message, the API retries it on a fallback model; if that also declines, the message is held for the streamer to review).
+`qwen2.5:7b` is a good fit for a laptop with 16 GB of RAM or a gaming GPU and understands Dutch, French and English. On a slower PC, try `OLLAMA_MODEL=qwen2.5:3b` (faster, a bit less accurate). The first check after starting takes a few seconds while the model loads; after that a check takes well under a second on a GPU.
+
+**Optional: Claude instead.** For the most accurate moderation you can use Claude (Anthropic's AI, billed per use) with a [Claude Console](https://platform.claude.com) account: run `ant auth login`, or put a key from platform.claude.com/settings/keys in `.env` as `ANTHROPIC_API_KEY=...`. When Claude credentials are set, AutoMod uses Claude automatically (force a choice with `AI_MODERATION_PROVIDER=ollama` or `claude`). It uses `claude-opus-5-5` at low effort (change it with `AI_MODERATION_MODEL`) with server-side refusal fallbacks: if the model declines a message, the API retries it on a fallback model, and if that also declines, the message is held for the streamer to review. With Claude, messages are sent to Anthropic; the privacy policy page then says so automatically.
 
 In demo mode (opening the HTML files without the server), a small word list stands in for the AI so you can try the flow, and the moderation page shows sample entries.
 
@@ -155,7 +160,7 @@ How it works: `supabase-store.js` loads all tables when the server starts and, a
 npm test
 ```
 
-`test/automod.test.js` runs the server against a local stand-in for the Claude API (no real calls, nothing billed) and checks held chat messages, timeouts, strictness levels, approving false positives, hidden donation messages, blocked posts, slow checks that remove a message afterwards, refusals, bans, and the request settings (model, structured output, effort, fallbacks). `test/supabase.test.js` checks the Supabase storage against a local stand-in for Supabase's REST API, including a server restart to prove all data is loaded back. `test/api.test.js` runs an end-to-end API test against a real server instance: accounts, account deletion, contact/report messages, follows, going live, WebRTC signalling permissions, chat, donations and fees, the subscription lifecycle (subscribe / no double charge / upgrade at renewal / cancel / resume), community posts, dashboards and ending a stream.
+`test/automod-ollama.test.js` checks the Ollama provider against a stand-in for Ollama (including AutoMod turning on by itself once Ollama starts). `test/automod.test.js` runs the server against a local stand-in for the Claude API (no real calls, nothing billed) and checks held chat messages, timeouts, strictness levels, approving false positives, hidden donation messages, blocked posts, slow checks that remove a message afterwards, refusals, bans, and the request settings (model, structured output, effort, fallbacks). `test/supabase.test.js` checks the Supabase storage against a local stand-in for Supabase's REST API, including a server restart to prove all data is loaded back. `test/api.test.js` runs an end-to-end API test against a real server instance: accounts, account deletion, contact/report messages, follows, going live, WebRTC signalling permissions, chat, donations and fees, the subscription lifecycle (subscribe / no double charge / upgrade at renewal / cancel / resume), community posts, dashboards and ending a stream.
 
 ## Architecture
 

@@ -64,7 +64,7 @@ before(async () => {
   server = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
     env: {
       ...process.env, PORT: String(PORT), HOST: '127.0.0.1', DATA_DIR, SUPABASE_URL: '',
-      AI_MODERATION: 'on', AI_MODERATION_MODEL: '', AUTOMOD_WAIT_MS: '1000',
+      AI_MODERATION: 'on', AI_MODERATION_PROVIDER: 'claude', AI_MODERATION_MODEL: '', AUTOMOD_WAIT_MS: '1000',
       ANTHROPIC_API_KEY: 'test-key', ANTHROPIC_AUTH_TOKEN: '', ANTHROPIC_BASE_URL: `http://127.0.0.1:${apiPort}`,
     },
     stdio: ['ignore', 'pipe', 'inherit'],

@@ -3540,6 +3540,7 @@
   }
 
   function pagePrivacy() {
+    const aiCloud = ((state.config && state.config.automod) || {}).provider === 'claude';
     const sections = [
       ['what', 'What we collect', `<ul>
         <li><strong>Account:</strong> username, display name, bio and your password (stored only as a secure hash, never in plain text).</li>
@@ -3547,8 +3548,8 @@
         <li><strong>Messages to us:</strong> support, feedback and report messages, and your email address if you give one.</li>
         <li><strong>Chat:</strong> recent chat messages are kept in memory to show the chat history, and are not stored permanently.</li></ul>`],
       ['video', 'Your video and audio', '<p>Live video travels directly from the streamer\'s device to each viewer (peer-to-peer). StreamHive does not record or store streams. Only a small preview image (thumbnail) is kept while you are live so viewers can find your stream. To set up the direct connection, devices exchange network addresses through a connection-helper (STUN) server.</p>'],
-      ['why', 'Why we use it', '<ul><li>To run your account and show your channel.</li><li>To process donations and monthly support, and keep payment records we are legally required to keep.</li><li>To keep the platform safe: moderation, fraud prevention and handling reports. Chat messages, donation messages and community posts are checked by AutoMod, an AI moderator (Anthropic\'s Claude), together with a few recent chat messages for context and the display names involved. Messages it blocks are shown to the streamer of that channel for review.</li><li>To answer your messages.</li></ul>'],
-      ['share', 'Who we share it with', '<p>We don\'t sell your personal data. We share it only with the payment provider (to process payments), hosting providers (to run the service), Anthropic (the AI provider that checks chat messages for abuse), and authorities when the law requires it.</p>'],
+      ['why', 'Why we use it', `<ul><li>To run your account and show your channel.</li><li>To process donations and monthly support, and keep payment records we are legally required to keep.</li><li>To keep the platform safe: moderation, fraud prevention and handling reports. Chat messages, donation messages and community posts are checked by AutoMod, an AI moderator, together with a few recent chat messages for context and the display names involved. ${aiCloud ? 'AutoMod uses Claude, made by Anthropic.' : 'The AI model runs on StreamHive\'s own server, so your messages are not sent to an outside AI company.'} Messages it blocks are shown to the streamer of that channel for review.</li><li>To answer your messages.</li></ul>`],
+      ['share', 'Who we share it with', `<p>We don\'t sell your personal data. We share it only with the payment provider (to process payments), hosting providers (to run the service), ${aiCloud ? 'Anthropic (the AI provider that checks chat messages for abuse), ' : ''}and authorities when the law requires it.</p>`],
       ['storage', 'Cookies and local storage', '<p>We don\'t use advertising or tracking cookies. Your browser stores your login session and your last stream title locally so you stay logged in.</p>'],
       ['keep', 'How long we keep it', '<p>Your account data is kept until you delete your account. Payment records are kept for the period required by accounting law, without your profile details.</p>'],
       ['rights', 'Your rights', '<p>Under the GDPR you can access, correct, export or delete your data, and object to how we use it. Delete your account in <a class="accent" href="#/settings">Settings</a>, or contact us through the <a class="accent" href="#/help">help center</a> for anything else. You can also file a complaint with the Belgian Data Protection Authority.</p>'],
